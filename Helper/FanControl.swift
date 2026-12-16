@@ -307,7 +307,7 @@ enum FanControlCLI {
     static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
         guard let cmd = args.first else {
-            fail("Usage: PingStatsFan <status | auto | set ... | daemon ...>")
+            fail("Usage: NanoStatsFan <status | auto | set ... | daemon ...>")
         }
         guard let smc = SMCFanClient() else {
             fail("AppleSMC service unavailable")
@@ -339,7 +339,7 @@ enum FanControlCLI {
             guard fanCount > 0 else { fail("No fans found on this Mac") }
             let rest = Array(args.dropFirst())
             guard rest.count >= 2, rest.count % 2 == 0 else {
-                fail("Usage: PingStatsFan set <all|index> <rpm> [<index2> <rpm2> ...]")
+                fail("Usage: NanoStatsFan set <all|index> <rpm> [<index2> <rpm2> ...]")
             }
             var targets: [Int: Int] = [:]
             var idx = 0
@@ -366,7 +366,7 @@ enum FanControlCLI {
         case "daemon":
             guard fanCount > 0 else { fail("No fans found on this Mac") }
             guard args.count >= 4 else {
-                fail("Usage: PingStatsFan daemon <configPath> <pidPath> <parentPid>")
+                fail("Usage: NanoStatsFan daemon <configPath> <pidPath> <parentPid>")
             }
             runDaemon(smc: smc, fanCount: fanCount, configPath: args[1], pidPath: args[2], parentPid: Int32(args[3]) ?? 0)
 

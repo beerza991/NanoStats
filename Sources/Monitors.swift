@@ -348,7 +348,7 @@ enum SysInfo {
 // MARK: - Ping
 
 final class PingMonitor {
-    private let queue = DispatchQueue(label: "pingstats.ping")
+    private let queue = DispatchQueue(label: "nanostats.ping")
     private(set) var inFlight = false
     private var seq: UInt16 = 0
     private var resolvedCache: (host: String, addr: sockaddr_in, at: Date)?

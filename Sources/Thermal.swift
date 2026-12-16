@@ -187,27 +187,27 @@ final class FanController {
         var errorDescription: String? {
             switch self {
             case .busy: return "Another fan update is in progress"
-            case .helperMissing: return "PingStatsFan helper binary not found in app bundle"
+            case .helperMissing: return "NanoStatsFan helper binary not found in app bundle"
             case .cancelled: return "Administrator authentication cancelled"
             case .failed(let msg): return msg
             }
         }
     }
 
-    private let queue = DispatchQueue(label: "pingstats.fanctrl", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "nanostats.fanctrl", qos: .userInitiated)
     private(set) var isBusy = false
     private(set) var activeCurve: FanCurveConfig?
     var isCurveActive: Bool { activeCurve != nil && isDaemonAlive() }
 
     private var supportDir: URL {
         FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/PingStats", isDirectory: true)
+            .appendingPathComponent("Library/Application Support/NanoStats", isDirectory: true)
     }
     private var configURL: URL { supportDir.appendingPathComponent("fan_curve.json") }
     private var pidURL: URL { supportDir.appendingPathComponent("fan_daemon.pid") }
 
     private func helperPath() -> String {
-        Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/PingStatsFan").path
+        Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/NanoStatsFan").path
     }
 
     func isDaemonAlive() -> Bool {

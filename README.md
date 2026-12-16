@@ -1,4 +1,4 @@
-# PingStats
+# NanoStats
 
 Native Apple Silicon (`arm64`, macOS 14.0+) ultra-lightweight macOS menu bar system monitor, real-time ICMP ping monitor, and temperature-curve SMC fan controller.
 
@@ -10,7 +10,7 @@ Native Apple Silicon (`arm64`, macOS 14.0+) ultra-lightweight macOS menu bar sys
   - **Monitor:** CPU P/E-core cluster usage, Apple Silicon AGX GPU utilization/VRAM, Memory & Swap pressure, Network throughput & ICMP Ping latency/jitter/packet loss, Power/SoC wattage & Battery health, and Thermal sensors.
   - **Apps:** Top CPU and RAM processes grouped cleanly by application.
   - **Devices:** Disk I/O, mounted volumes, and connected Bluetooth devices with battery levels.
-  - **Fans:** Manual RPM control and a **CPU/GPU Temperature-Driven Auto Fan Curve** powered by the `PingStatsFan` helper daemon (with `Ftst=1` unlock for Apple Silicon M3/M4+, hysteresis/smoothing, 95°C thermal safety override, and automatic restore on exit).
+  - **Fans:** Manual RPM control and a **CPU/GPU Temperature-Driven Auto Fan Curve** powered by the `NanoStatsFan` helper daemon (with `Ftst=1` unlock for Apple Silicon M3/M4+, hysteresis/smoothing, 95°C thermal safety override, and automatic restore on exit).
 - **Customization & Convenience:** Native macOS System Settings–style customization window, right-click quick menu, and Launch at Login support.
 
 ## Requirements
@@ -28,12 +28,12 @@ Native Apple Silicon (`arm64`, macOS 14.0+) ultra-lightweight macOS menu bar sys
 ./build.sh --universal
 
 # Install to /Applications and launch
-cp -R build/PingStats.app /Applications/
-open /Applications/PingStats.app
+cp -R build/NanoStats.app /Applications/
+open /Applications/NanoStats.app
 ```
 
 ## Project Structure
 
-- `build.sh` — Builds `PingStats.app` and `PingStatsFan` helper using `swiftc` and ad-hoc signs the bundle.
+- `build.sh` — Builds `NanoStats.app` and `NanoStatsFan` helper using `swiftc` and ad-hoc signs the bundle.
 - `Sources/` — Main menu bar application (`main.swift`, `Monitors.swift`, `GPU.swift`, `Power.swift`, `Thermal.swift`, `Extras.swift`, `Settings.swift`, `Popover.swift`).
-- `Helper/FanControl.swift` — `PingStatsFan` CLI & daemon for SMC manual fan speed and temperature-curve automation.
+- `Helper/FanControl.swift` — `NanoStatsFan` CLI & daemon for SMC manual fan speed and temperature-curve automation.

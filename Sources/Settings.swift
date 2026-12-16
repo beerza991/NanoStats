@@ -446,7 +446,7 @@ final class CustomizeWindowController: NSWindowController {
             backing: .buffered,
             defer: false
         )
-        win.title = "PingStats Settings"
+        win.title = "NanoStats Settings"
         win.titlebarAppearsTransparent = false
         win.isReleasedWhenClosed = false
         win.center()

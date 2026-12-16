@@ -17,7 +17,7 @@ struct ProcessSnapshot {
 }
 
 final class ProcessMonitor {
-    private let queue = DispatchQueue(label: "pingstats.procs", qos: .utility)
+    private let queue = DispatchQueue(label: "nanostats.procs", qos: .utility)
     private var inFlight = false
 
     func sampleAsync(completion: @escaping (ProcessSnapshot) -> Void) {
@@ -229,7 +229,7 @@ struct BluetoothDeviceInfo {
 }
 
 final class BluetoothMonitor {
-    private let queue = DispatchQueue(label: "pingstats.bluetooth", qos: .utility)
+    private let queue = DispatchQueue(label: "nanostats.bluetooth", qos: .utility)
     private var inFlight = false
     private var lastFetch = Date.distantPast
     private var cached: [BluetoothDeviceInfo] = []

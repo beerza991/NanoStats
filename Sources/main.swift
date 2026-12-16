@@ -804,7 +804,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         menu.addItem(item("Open at Login", #selector(toggleLogin(_:))))
         menu.addItem(.separator())
         menu.addItem(item("Activity Monitor…", #selector(openActivityMonitor)))
-        menu.addItem(NSMenuItem(title: "Quit PingStats", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        menu.addItem(NSMenuItem(title: "Quit NanoStats", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
 
         return menu
     }
@@ -1090,7 +1090,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
 // MARK: - Launch at login (SMAppService native Login Item with LaunchAgent fallback)
 
 enum LoginItem {
-    static let label = "com.local.pingstats"
+    static let label = "com.local.nanostats"
     static var plistURL: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(label).plist")
     }
