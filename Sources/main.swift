@@ -16,7 +16,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
     let powerMon = PowerMonitor()
     let thermalMon = ThermalMonitor()
     let fanCtrl = FanController()
+    lazy var updater: Updater = {
+        let u = Updater(settings: settings) { [weak self] in
+            self?.fanCtrl.stopDaemonOnExit()
+        }
+        u.onStateChanged = { [weak self] st in
+            self?.customizeWC?.setUpdateState(st)
+            if case .updateAvailable(let v, _) = st {
+                self?.updateMenuItem?.title = "Update Available (v\(v))…"
+            } else {
+                self?.updateMenuItem?.title = "Check for Updates…"
+            }
+        }
+        return u
+    }()
     var fanModeMenuItem: NSMenuItem?
+    var updateMenuItem: NSMenuItem?
 
     // Dropdown-only monitors (0% CPU when Popover is closed)
     let processMon = ProcessMonitor()
@@ -116,6 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         startTimers()
         sampleSystem(forceDetailed: false)
         doPing()
+        updater.checkOnLaunchIfNeeded()
     }
 
     func applicationWillTerminate(_ n: Notification) {
@@ -956,6 +972,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
 
         menu.addItem(.separator())
         menu.addItem(item("Clear History", #selector(clearHistory)))
+        let updItem = item("Check for Updates…", #selector(checkForUpdates))
+        updateMenuItem = updItem
+        menu.addItem(updItem)
         menu.addItem(item("Open at Login", #selector(toggleLogin(_:))))
         menu.addItem(.separator())
         menu.addItem(item("Activity Monitor…", #selector(openActivityMonitor)))
@@ -1139,7 +1158,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
 
     @objc func openCustomize() {
         if customizeWC == nil {
-            customizeWC = CustomizeWindowController(settings: settings) { [weak self] restartTimers, hostChanged in
+            customizeWC = CustomizeWindowController(
+                settings: settings,
+                onCheckUpdates: { [weak self] in self?.updater.checkForUpdates(interactive: true) }
+            ) { [weak self] restartTimers, hostChanged in
                 guard let self = self else { return }
                 if hostChanged {
                     self.gatewayCache = nil
@@ -1150,8 +1172,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
                 if restartTimers { self.startTimers() }
                 self.renderNow()
             }
+            customizeWC?.setUpdateState(updater.state)
         }
         customizeWC?.show()
+    }
+
+    @objc func checkForUpdates() {
+        updater.checkForUpdates(interactive: true)
     }
 
     @objc func toggleSetting(_ s: NSMenuItem) {

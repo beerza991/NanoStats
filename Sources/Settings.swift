@@ -86,6 +86,10 @@ final class Settings {
         "menuSpacing": 3,
         "detailSlots": 60,
         "sysInterval": 1.0,
+
+        // Updates
+        "autoCheckUpdates": true,
+        "lastUpdateCheck": 0.0,
     ]
 
     init() {
@@ -205,6 +209,10 @@ final class Settings {
     var menuSpacing: Int { get { max(2, d.integer(forKey: "menuSpacing")) } set { d.set(newValue, forKey: "menuSpacing") } }
     var detailSlots: Int { get { max(10, d.integer(forKey: "detailSlots")) } set { d.set(newValue, forKey: "detailSlots") } }
     var sysInterval: Double { get { max(0.5, d.double(forKey: "sysInterval")) } set { d.set(newValue, forKey: "sysInterval") } }
+
+    // Updates
+    var autoCheckUpdates: Bool { get { d.bool(forKey: "autoCheckUpdates") } set { d.set(newValue, forKey: "autoCheckUpdates") } }
+    var lastUpdateCheck: Double { get { d.double(forKey: "lastUpdateCheck") } set { d.set(newValue, forKey: "lastUpdateCheck") } }
 
     // MARK: Presets
 
@@ -415,6 +423,7 @@ final class CustomizeWindowController: NSWindowController {
 
     private let settings: Settings
     private let onChange: (_ restartTimers: Bool, _ hostChanged: Bool) -> Void
+    private let onCheckUpdates: (() -> Void)?
 
     private var switches: [(key: String, toggle: NSSwitch)] = []
     private var sidebarButtons: [SidebarRowButton] = []
@@ -435,9 +444,13 @@ final class CustomizeWindowController: NSWindowController {
     private var sysIntervalPopup: NSPopUpButton?
     private var detailSlotsPopup: NSPopUpButton?
     private var spacingPopup: NSPopUpButton?
+    private var updateStatusLabel: NSTextField?
+    private var updateCheckBtn: NSButton?
+    private var lastUpdateCheckLabel: NSTextField?
 
-    init(settings: Settings, onChange: @escaping (_ restartTimers: Bool, _ hostChanged: Bool) -> Void) {
+    init(settings: Settings, onCheckUpdates: (() -> Void)? = nil, onChange: @escaping (_ restartTimers: Bool, _ hostChanged: Bool) -> Void) {
         self.settings = settings
+        self.onCheckUpdates = onCheckUpdates
         self.onChange = onChange
 
         let win = NSWindow(
@@ -479,6 +492,33 @@ final class CustomizeWindowController: NSWindowController {
         selectPopup(sysIntervalPopup, doubleValue: settings.sysInterval)
         selectPopup(detailSlotsPopup, intValue: settings.detailSlots)
         selectPopup(spacingPopup, intValue: settings.menuSpacing)
+        refreshLastCheckedLabel()
+    }
+
+    func setUpdateState(_ state: Updater.State) {
+        updateStatusLabel?.stringValue = state.statusText
+        if case .checking = state {
+            updateCheckBtn?.isEnabled = false
+            updateCheckBtn?.title = "Checking…"
+        } else if case .downloading = state {
+            updateCheckBtn?.isEnabled = false
+            updateCheckBtn?.title = "Downloading…"
+        } else {
+            updateCheckBtn?.isEnabled = true
+            updateCheckBtn?.title = "Check Now"
+        }
+        refreshLastCheckedLabel()
+    }
+
+    private func refreshLastCheckedLabel() {
+        let ts = settings.lastUpdateCheck
+        if ts <= 0 {
+            lastUpdateCheckLabel?.stringValue = "Never"
+        } else {
+            let fmt = RelativeDateTimeFormatter()
+            fmt.unitsStyle = .full
+            lastUpdateCheckLabel?.stringValue = fmt.localizedString(for: Date(timeIntervalSince1970: ts), relativeTo: Date())
+        }
     }
 
     func selectPage(_ index: Int) {
@@ -657,7 +697,7 @@ final class CustomizeWindowController: NSWindowController {
             presetBar.bottomAnchor.constraint(equalTo: rightPane.bottomAnchor, constant: -10),
         ])
 
-        // Build all 8 pages
+        // Build all 9 pages
         let specs: [(PageMeta, NSView)] = [
             (PageMeta(title: "Ping", subtitle: "Latency bars, target host, and ping interval", symbol: "network"), buildPingPage()),
             (PageMeta(title: "CPU", subtitle: "CPU utilization and Apple Silicon P/E core clusters", symbol: "cpu"), buildCPUPage()),
@@ -667,6 +707,7 @@ final class CustomizeWindowController: NSWindowController {
             (PageMeta(title: "RAM", subtitle: "Unified memory usage and percentage", symbol: "memorychip"), buildRAMPage()),
             (PageMeta(title: "Network", subtitle: "Download/upload speeds and preferred units", symbol: "arrow.up.arrow.down"), buildNetPage()),
             (PageMeta(title: "Display", subtitle: "Menu bar styling, sparkline overlays, and refresh rate", symbol: "slider.horizontal.3"), buildDisplayPage()),
+            (PageMeta(title: "Updates", subtitle: "Version info and automatic GitHub Releases updates", symbol: "arrow.triangle.2.circlepath"), buildUpdatesPage()),
         ]
 
         for (i, (meta, page)) in specs.enumerated() {
@@ -957,6 +998,66 @@ final class CustomizeWindowController: NSWindowController {
                 popupRow("Dropdown Graph History", slots),
             ]),
         ])
+    }
+
+    private func buildUpdatesPage() -> NSView {
+        let verLabel = NSTextField(labelWithString: "NanoStats v\(Updater.currentVersion) (build \(Updater.currentBuild))")
+        verLabel.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
+        let verRow = rowContainer(
+            left: { let l = NSTextField(labelWithString: "Current Version"); l.font = .systemFont(ofSize: 12.5); return l }(),
+            right: verLabel
+        )
+
+        let lastLbl = NSTextField(labelWithString: "Never")
+        lastLbl.font = .systemFont(ofSize: 12)
+        lastLbl.textColor = .secondaryLabelColor
+        lastUpdateCheckLabel = lastLbl
+        let lastRow = rowContainer(
+            left: { let l = NSTextField(labelWithString: "Last Checked"); l.font = .systemFont(ofSize: 12.5); return l }(),
+            right: lastLbl
+        )
+
+        let statusLbl = NSTextField(labelWithString: "Ready to check for updates")
+        statusLbl.font = .systemFont(ofSize: 12)
+        statusLbl.textColor = .secondaryLabelColor
+        statusLbl.lineBreakMode = .byTruncatingTail
+        statusLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        updateStatusLabel = statusLbl
+
+        let checkBtn = NSButton(title: "Check Now", target: self, action: #selector(checkUpdatesClicked))
+        checkBtn.bezelStyle = .rounded
+        checkBtn.controlSize = .small
+        updateCheckBtn = checkBtn
+
+        let statusRow = rowContainer(left: statusLbl, right: checkBtn)
+
+        let ghBtn = NSButton(title: "Open GitHub", target: self, action: #selector(openReleasesPage))
+        ghBtn.bezelStyle = .rounded
+        ghBtn.controlSize = .small
+        let ghRow = rowContainer(
+            left: { let l = NSTextField(labelWithString: "Source: github.com/\(Updater.repo)"); l.font = .systemFont(ofSize: 12); l.textColor = .secondaryLabelColor; return l }(),
+            right: ghBtn
+        )
+
+        return pageStack([
+            sectionBlock("SOFTWARE UPDATE", rows: [
+                verRow,
+                lastRow,
+                statusRow,
+            ]),
+            sectionBlock("PREFERENCES", rows: [
+                switchRow("Automatically Check for Updates (Daily)", "autoCheckUpdates"),
+                ghRow,
+            ]),
+        ])
+    }
+
+    @objc private func checkUpdatesClicked() {
+        onCheckUpdates?()
+    }
+
+    @objc private func openReleasesPage() {
+        NSWorkspace.shared.open(Updater.releasesPageURL)
     }
 
     // MARK: Actions

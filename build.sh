@@ -1,17 +1,28 @@
 #!/bin/zsh
-# Build NanoStats.app natively for Apple Silicon (arm64) – or pass --universal
+# Build NanoStats.app natively for Apple Silicon (arm64) – pass --universal and/or --release
 set -e
 cd "${0:A:h}"
 
 APP="build/NanoStats.app"
 ARCH="${ARCH:-$(uname -m)}"
 MIN_OS="14.0"
+VERSION="1.2"
+BUILD="3"
+UNIVERSAL=0
+RELEASE=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --universal) UNIVERSAL=1 ;;
+    --release)   RELEASE=1 ;;
+  esac
+done
 
 rm -rf "$APP" build/PingStats.app
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" build/ModuleCache
 export CLANG_MODULE_CACHE_PATH="$PWD/build/ModuleCache"
 
-if [[ "$1" == "--universal" ]]; then
+if [[ "$UNIVERSAL" -eq 1 ]]; then
   for a in arm64 x86_64; do
     swiftc -O \
       -module-cache-path build/ModuleCache \
@@ -54,8 +65,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key><string>com.local.nanostats</string>
   <key>CFBundleExecutable</key><string>NanoStats</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.2</string>
-  <key>CFBundleVersion</key><string>3</string>
+  <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+  <key>CFBundleVersion</key><string>${BUILD}</string>
   <key>LSMinimumSystemVersion</key><string>${MIN_OS}</string>
   <key>LSArchitecturePriority</key>
   <array>
@@ -71,3 +82,12 @@ codesign --force --deep --sign - "$APP" 2>/dev/null || true
 echo "✅ Built $APP ($(file -b "$APP/Contents/MacOS/NanoStats"))"
 echo "   Run:     open $APP"
 echo "   Install: cp -R $APP /Applications/"
+
+if [[ "$RELEASE" -eq 1 ]]; then
+  SUFFIX="${ARCH}"
+  if [[ "$UNIVERSAL" -eq 1 ]]; then SUFFIX="universal"; fi
+  ZIP="build/NanoStats-v${VERSION}-${SUFFIX}.zip"
+  rm -f "$ZIP"
+  ditto -c -k --keepParent "$APP" "$ZIP"
+  echo "📦 Packaged release archive: $ZIP"
+fi
