@@ -6,8 +6,8 @@ cd "${0:A:h}"
 APP="build/NanoStats.app"
 ARCH="${ARCH:-$(uname -m)}"
 MIN_OS="14.0"
-VERSION="1.3"
-BUILD="4"
+VERSION="1.4"
+BUILD="5"
 UNIVERSAL=0
 RELEASE=0
 
