@@ -257,6 +257,24 @@ final class NetworkMonitor {
     private(set) var sessionDown: Double = 0
     private(set) var sessionUp: Double = 0
 
+    func resetDelta() {
+        prev.removeAll()
+        prevTime = 0
+    }
+
+    private static func counterDelta(_ current: UInt32, _ previous: UInt32, dt: TimeInterval) -> UInt64 {
+        guard dt > 0 else { return 0 }
+        let maxPlausibleBytesPerSec = 12_500_000_000.0 // 100 Gbps sanity cap
+        if current >= previous {
+            let d = UInt64(current - previous)
+            return Double(d) / dt <= maxPlausibleBytesPerSec ? d : 0
+        }
+        // Distinguish real 32-bit wraparound from interface counter reset to 0.
+        let wrapped = UInt64(current &- previous)
+        let maxWrapBytesPerSec = 2_500_000_000.0 // 20 Gbps
+        return Double(wrapped) / dt <= maxWrapBytesPerSec ? wrapped : 0
+    }
+
     /// Returns bytes/sec (down, up) since the previous call. Counts physical "en*" interfaces only.
     func sample() -> (down: Double, up: Double) {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
@@ -284,13 +302,13 @@ final class NetworkMonitor {
         let now = ProcessInfo.processInfo.systemUptime
         defer { prev = current; prevTime = now }
         let dt = now - prevTime
-        guard prevTime > 0, dt > 0 else { return (0, 0) }
+        guard prevTime > 0, dt > 0, dt < 60 else { return (0, 0) }
 
         var dIn: UInt64 = 0, dOut: UInt64 = 0
         for (name, c) in current {
             guard let p = prev[name] else { continue }
-            dIn  += UInt64(c.inB &- p.inB)    // wrapping math handles 32-bit counter overflow
-            dOut += UInt64(c.outB &- p.outB)
+            dIn  += Self.counterDelta(c.inB, p.inB, dt: dt)
+            dOut += Self.counterDelta(c.outB, p.outB, dt: dt)
         }
         sessionDown += Double(dIn)
         sessionUp += Double(dOut)
@@ -480,7 +498,7 @@ final class PingMonitor {
         return Double(num)
     }
 
-    /// Default gateway IP (your router), or nil.
+    /// Default gateway IP (your router), or nil. Safe to call off the main thread.
     static func defaultGateway() -> String? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/sbin/route")
@@ -489,8 +507,14 @@ final class PingMonitor {
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice
         do { try p.run() } catch { return nil }
+
+        let watchdog = DispatchWorkItem { if p.isRunning { p.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(2), execute: watchdog)
+
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
+        watchdog.cancel()
+
         guard let s = String(data: data, encoding: .utf8) else { return nil }
         for line in s.split(separator: "\n") {
             let t = line.trimmingCharacters(in: .whitespaces)

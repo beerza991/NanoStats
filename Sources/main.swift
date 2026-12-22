@@ -50,6 +50,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
     var pingTimer: Timer?, sysTimer: Timer?, extrasTimer: Timer?
     var popoverOpen = false
     var redrawScheduled = false
+    var wakeWorkItem: DispatchWorkItem?
+    private var sleepObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
     let historyMax = 300
 
     private let fanSymbolBase = NSImage(systemSymbolName: "fan.fill", accessibilityDescription: nil)
@@ -89,6 +92,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         dashboard.onFanApplyCurve = { [weak self] cfg in self?.applyFanCurve(cfg) }
 
         quickMenu = buildQuickMenu()
+        registerSleepWakeObservers()
         _ = cpuMon.sample()
         _ = netMon.sample()
         startTimers()
@@ -97,7 +101,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
     }
 
     func applicationWillTerminate(_ n: Notification) {
+        wakeWorkItem?.cancel()
+        pingTimer?.invalidate(); sysTimer?.invalidate(); extrasTimer?.invalidate()
+        let nc = NSWorkspace.shared.notificationCenter
+        if let o = sleepObserver { nc.removeObserver(o) }
+        if let o = wakeObserver { nc.removeObserver(o) }
         fanCtrl.stopDaemonOnExit()
+    }
+
+    private func registerSleepWakeObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        sleepObserver = nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            self.wakeWorkItem?.cancel()
+            self.pingTimer?.invalidate(); self.pingTimer = nil
+            self.sysTimer?.invalidate(); self.sysTimer = nil
+            self.extrasTimer?.invalidate(); self.extrasTimer = nil
+        }
+        wakeObserver = nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            self.wakeWorkItem?.cancel()
+            self.netMon.resetDelta()
+            self.diskMon.resetDelta()
+            self.gatewayCache = nil
+            self.pingMon.invalidateCache()
+
+            // Give network & SMC a moment to settle after wake before resuming polling.
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                _ = self.cpuMon.sample()
+                _ = self.netMon.sample()
+                self.startTimers()
+                if self.popoverOpen {
+                    self.extrasTimer?.invalidate()
+                    self.extrasTimer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
+                        self?.refreshExtras(forceBluetooth: false)
+                    }
+                    RunLoop.main.add(self.extrasTimer!, forMode: .common)
+                }
+                self.sampleSystem(forceDetailed: self.popoverOpen)
+                self.doPing()
+            }
+            self.wakeWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
+        }
     }
 
     // MARK: Timers & Polling
@@ -222,12 +269,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
     }
 
     var gatewayCache: (ip: String, at: Date)?
+    private var gatewayInFlight = false
+    private let gatewayQueue = DispatchQueue(label: "nanostats.gateway", qos: .utility)
+
     func resolvedHost() -> String {
         guard settings.host == "gateway" else { return settings.host }
         if let c = gatewayCache, Date().timeIntervalSince(c.at) < 30 { return c.ip }
-        let ip = PingMonitor.defaultGateway() ?? "1.1.1.1"
-        gatewayCache = (ip, Date())
-        return ip
+        refreshGatewayAsync()
+        return gatewayCache?.ip ?? "1.1.1.1"
+    }
+
+    private func refreshGatewayAsync() {
+        guard !gatewayInFlight else { return }
+        gatewayInFlight = true
+        gatewayQueue.async { [weak self] in
+            let ip = PingMonitor.defaultGateway() ?? "1.1.1.1"
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.gatewayCache = (ip, Date())
+                self.gatewayInFlight = false
+            }
+        }
     }
 
     var activeGPU: GPUInfo? {

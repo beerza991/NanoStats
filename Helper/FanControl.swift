@@ -2,6 +2,9 @@ import Foundation
 import IOKit
 import Darwin
 
+@_silgen_name("proc_pidpath")
+private func proc_pidpath(_ pid: Int32, _ buffer: UnsafeMutableRawPointer, _ buffersize: UInt32) -> Int32
+
 /// Standalone privileged helper for reading and writing AppleSMC fan mode/target keys,
 /// plus an optional lightweight background temperature-curve daemon.
 final class SMCFanClient {
@@ -377,9 +380,30 @@ enum FanControlCLI {
 
     // MARK: Curve Daemon
 
+    private static func processPath(pid: Int32) -> String? {
+        var buf = [CChar](repeating: 0, count: 4096)
+        let n = proc_pidpath(pid, &buf, UInt32(buf.count))
+        guard n > 0 else { return nil }
+        return String(cString: buf)
+    }
+
+    private static func isParentAlive(parentPid: Int32, expectedPath: String?) -> Bool {
+        guard parentPid > 1 else { return true }
+        if kill(parentPid, 0) != 0 && errno == ESRCH {
+            return false
+        }
+        // Guard against PID reuse if the parent crashed and macOS reassigned the PID.
+        if let expected = expectedPath, let current = processPath(pid: parentPid), current != expected {
+            return false
+        }
+        return true
+    }
+
     private static func runDaemon(smc: SMCFanClient, fanCount: Int, configPath: String, pidPath: String, parentPid: Int32) {
         signal(SIGTERM, SIG_IGN)
         signal(SIGINT, SIG_IGN)
+
+        let expectedParentPath = parentPid > 1 ? processPath(pid: parentPid) : nil
 
         let fm = FileManager.default
         let pidStr = "\(ProcessInfo.processInfo.processIdentifier)\n"
@@ -425,7 +449,7 @@ enum FanControlCLI {
         _ = readConfigIfChanged()
 
         while true {
-            if parentPid > 1 && kill(parentPid, 0) != 0 && errno == ESRCH {
+            if !isParentAlive(parentPid: parentPid, expectedPath: expectedParentPath) {
                 cleanupAndExit()
             }
 
@@ -477,7 +501,8 @@ enum FanControlCLI {
                     if smoothTemp >= 95.0 {
                         var emergency: [Int: Int] = [:]
                         for i in 0..<fanCount { emergency[i] = hwLimits[i].max }
-                        let needsWrite = configChanged || !curveEngaged || emergency.contains { abs(($0.value) - (lastWrittenTargets[$0.key] ?? -1)) >= 50 } || Int((smc.read("F0Md") ?? -1).rounded()) != 1
+                        let drifted = (0..<fanCount).contains { Int((smc.read("F\($0)Md") ?? -1).rounded()) != 1 }
+                        let needsWrite = configChanged || !curveEngaged || emergency.contains { abs(($0.value) - (lastWrittenTargets[$0.key] ?? -1)) >= 50 } || drifted
                         if needsWrite {
                             let res = applyManualTargets(smc: smc, fanCount: fanCount, targets: emergency)
                             if res.ok { curveEngaged = true; lastWrittenTargets = res.clamped }
@@ -519,7 +544,7 @@ enum FanControlCLI {
             // Sleep 1.4s in 200ms slices so config changes / parent exit react rapidly.
             for _ in 0..<7 {
                 usleep(200_000)
-                if parentPid > 1 && kill(parentPid, 0) != 0 && errno == ESRCH {
+                if !isParentAlive(parentPid: parentPid, expectedPath: expectedParentPath) {
                     cleanupAndExit()
                 }
                 if readConfigIfChanged() { break }
