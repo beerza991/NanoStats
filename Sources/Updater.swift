@@ -404,21 +404,18 @@ final class Updater: NSObject {
         state = .idle
     }
 
-    private func installFromZip(at tempFileURL: URL, version: String) {
+    private func installFromZip(workDir: URL, zipDest: URL, version: String) {
         progressLabel?.stringValue = "Installing NanoStats v\(version)…"
         progressBar?.isIndeterminate = true
         progressBar?.startAnimation(nil)
 
         let fm = FileManager.default
-        let workDir = fm.temporaryDirectory.appendingPathComponent("NanoStatsUpdate-\(UUID().uuidString)")
-        let zipDest = workDir.appendingPathComponent("NanoStats.zip")
         let extractDir = workDir.appendingPathComponent("extracted")
         let targetApp = Bundle.main.bundleURL
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
                 try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
-                try fm.moveItem(at: tempFileURL, to: zipDest)
 
                 // Extract using ditto (preserves macOS bundle metadata, symlinks, permissions)
                 let ditto = Process()
@@ -567,7 +564,31 @@ extension Updater: URLSessionDownloadDelegate {
         self.downloadTask = nil
         downloadSession?.finishTasksAndInvalidate()
         downloadSession = nil
-        installFromZip(at: location, version: version)
+
+        if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            hideProgressWindow()
+            let msg = "Download failed (HTTP \(http.statusCode))"
+            state = .error(msg)
+            showInfoAlert(title: "Download Failed", message: msg, style: .warning)
+            return
+        }
+
+        // Move the temp file synchronously BEFORE returning, because URLSession deletes `location` immediately on return.
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("NanoStatsUpdate-\(UUID().uuidString)")
+        let zipDest = workDir.appendingPathComponent("NanoStats.zip")
+        do {
+            try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+            try fm.moveItem(at: location, to: zipDest)
+        } catch {
+            try? fm.removeItem(at: workDir)
+            hideProgressWindow()
+            state = .error(error.localizedDescription)
+            showInfoAlert(title: "Update Failed", message: error.localizedDescription, style: .warning)
+            return
+        }
+
+        installFromZip(workDir: workDir, zipDest: zipDest, version: version)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
