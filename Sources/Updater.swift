@@ -314,6 +314,10 @@ final class Updater: NSObject {
     // MARK: Download & Install
 
     private func startDownload(release: ReleaseInfo, assetURL: URL) {
+        downloadTask?.cancel()
+        downloadTask = nil
+        downloadSession?.invalidateAndCancel()
+        downloadSession = nil
         downloadingRelease = release
         state = .downloading(version: release.versionString, progress: 0)
         showProgressWindow(version: release.versionString)
@@ -437,6 +441,18 @@ final class Updater: NSObject {
                 let plistURL = newApp.appendingPathComponent("Contents/Info.plist")
                 guard fm.fileExists(atPath: exeURL.path), fm.fileExists(atPath: plistURL.path) else {
                     throw NSError(domain: "NanoStatsUpdater", code: 3, userInfo: [NSLocalizedDescriptionKey: "Downloaded app bundle is incomplete."])
+                }
+
+                // Verify bundle code signature before stripping quarantine
+                let codesign = Process()
+                codesign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+                codesign.arguments = ["--verify", "--deep", "--strict", newApp.path]
+                codesign.standardOutput = FileHandle.nullDevice
+                codesign.standardError = FileHandle.nullDevice
+                try codesign.run()
+                codesign.waitUntilExit()
+                guard codesign.terminationStatus == 0 else {
+                    throw NSError(domain: "NanoStatsUpdater", code: 4, userInfo: [NSLocalizedDescriptionKey: "Downloaded app bundle failed code signature verification."])
                 }
 
                 // Remove quarantine attribute if present

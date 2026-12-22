@@ -30,67 +30,10 @@ struct ThermalInfo {
 
 final class ThermalMonitor {
     private let smc = SMC()
-    private let cpuKey: String?
-    private let cpuFallbackKeys: [String]
-    private let gpuKeys: [String]
-    private let ssdKeys: [String]
-    private let batKeys: [String]
-    private let fanCount: Int
-    private let fanLimits: [(min: Int, max: Int)]
-    private let hasFtst: Bool
+    private let sensors: SMCSensorMap
 
     init() {
-        guard let smc = smc else {
-            cpuKey = nil; cpuFallbackKeys = []; gpuKeys = []; ssdKeys = []; batKeys = []
-            fanCount = 0; fanLimits = []; hasFtst = false
-            return
-        }
-
-        let keys = smc.allKeys()
-        let keySet = Set(keys)
-        hasFtst = keySet.contains("Ftst")
-
-        // CPU temperature: prefer composite die sensor TCMb (M3/M4), else valid Tp*/Te* or Intel TC0*
-        if keySet.contains("TCMb"), let v = smc.read("TCMb"), v > 15, v < 125 {
-            cpuKey = "TCMb"
-            cpuFallbackKeys = []
-        } else {
-            cpuKey = nil
-            let appleCPU = keys.filter { ($0.hasPrefix("Tp") || $0.hasPrefix("Te")) }
-                .filter { if let v = smc.read($0) { return v > 15 && v < 125 }; return false }
-            if !appleCPU.isEmpty {
-                cpuFallbackKeys = Array(appleCPU.prefix(16))
-            } else {
-                cpuFallbackKeys = ["TC0P", "TC0D", "TC0E", "TC0F", "TCXC"].filter { keySet.contains($0) }
-            }
-        }
-
-        // GPU temperature: pick active Tg* cluster sensors (or Intel TG0*)
-        let appleGPU = keys.filter { $0.hasPrefix("Tg") }
-            .compactMap { k -> (String, Double)? in
-                guard let v = smc.read(k), v > 15, v < 125 else { return nil }
-                return (k, v)
-            }
-        if !appleGPU.isEmpty {
-            let sorted = appleGPU.sorted { $0.1 > $1.1 }
-            let keep = max(1, min(8, (sorted.count + 1) / 2))
-            gpuKeys = sorted.prefix(keep).map(\.0)
-        } else {
-            gpuKeys = ["TG0D", "TG0P", "TG0M"].filter { keySet.contains($0) }
-        }
-
-        ssdKeys = ["TH0x", "TH0b", "TH0a", "TN0P"].filter { keySet.contains($0) }
-        batKeys = ["TB0T", "TB1T", "TB2T"].filter { keySet.contains($0) }
-
-        let n = Int((smc.read("FNum") ?? 0).rounded())
-        fanCount = max(0, min(8, n))
-        var limits: [(Int, Int)] = []
-        for i in 0..<fanCount {
-            let mn = Int((smc.read("F\(i)Mn") ?? 0).rounded())
-            let mx = Int((smc.read("F\(i)Mx") ?? 0).rounded())
-            limits.append((mn, mx))
-        }
-        fanLimits = limits
+        sensors = SMCSensorMap(smc: smc)
     }
 
     func sample(detailed: Bool = true, readCPU: Bool = true, readGPU: Bool = true, readFans: Bool = true) -> ThermalInfo {
@@ -98,39 +41,29 @@ final class ThermalMonitor {
         var info = ThermalInfo()
 
         if detailed || readCPU {
-            if let k = cpuKey, let v = smc.read(k), v > 10, v < 130 {
-                info.cpuC = v
-            } else if !cpuFallbackKeys.isEmpty {
-                let vals = cpuFallbackKeys.compactMap { smc.read($0) }.filter { $0 > 10 && $0 < 130 }
-                if !vals.isEmpty { info.cpuC = vals.reduce(0, +) / Double(vals.count) }
-            }
+            info.cpuC = sensors.readCPU(smc: smc)
         }
 
-        if detailed || readGPU, !gpuKeys.isEmpty {
-            let vals = gpuKeys.compactMap { smc.read($0) }.filter { $0 > 10 && $0 < 130 }
-            if !vals.isEmpty { info.gpuC = vals.reduce(0, +) / Double(vals.count) }
+        if detailed || readGPU {
+            info.gpuC = sensors.readGPU(smc: smc)
         }
 
         if detailed {
-            for k in ssdKeys {
-                if let v = smc.read(k), v > 5, v < 110 { info.ssdC = v; break }
-            }
-            for k in batKeys {
-                if let v = smc.read(k), v > 5, v < 90 { info.batteryC = v; break }
-            }
-            if hasFtst {
+            info.ssdC = sensors.readSSD(smc: smc)
+            info.batteryC = sensors.readBattery(smc: smc)
+            if sensors.hasFtst {
                 info.fanTestUnlocked = Int((smc.read("Ftst") ?? 0).rounded()) == 1
             }
         }
 
-        if (detailed || readFans), fanCount > 0 {
+        if (detailed || readFans), sensors.fanCount > 0 {
             var fans: [FanInfo] = []
-            fans.reserveCapacity(fanCount)
-            for i in 0..<fanCount {
+            fans.reserveCapacity(sensors.fanCount)
+            for i in 0..<sensors.fanCount {
                 let rpm = max(0, Int((smc.read("F\(i)Ac") ?? 0).rounded()))
                 let mode = detailed ? Int((smc.read("F\(i)Md") ?? 0).rounded()) : 0
                 let target = detailed ? max(0, Int((smc.read("F\(i)Tg") ?? 0).rounded())) : 0
-                let lim = fanLimits[i]
+                let lim = sensors.fanLimits[i]
                 fans.append(FanInfo(index: i, rpm: rpm, minRpm: lim.min, maxRpm: lim.max, mode: mode, targetRpm: target))
             }
             info.fans = fans
@@ -220,6 +153,10 @@ final class FanController {
     }
 
     func applyCurve(_ cfg: FanCurveConfig, completion: @escaping (Result<String, Error>) -> Void) {
+        guard !isBusy else {
+            completion(.failure(FanError.busy))
+            return
+        }
         let payload = DaemonControlFile(
             mode: "curve",
             sensor: cfg.sensor,
@@ -248,6 +185,10 @@ final class FanController {
     }
 
     func setAuto(completion: @escaping (Result<String, Error>) -> Void) {
+        guard !isBusy else {
+            completion(.failure(FanError.busy))
+            return
+        }
         activeCurve = nil
         if isDaemonAlive() {
             _ = writeConfig(DaemonControlFile(mode: "auto"))
@@ -259,6 +200,10 @@ final class FanController {
     }
 
     func setManual(targets: [(index: Int, rpm: Int)], completion: @escaping (Result<String, Error>) -> Void) {
+        guard !isBusy else {
+            completion(.failure(FanError.busy))
+            return
+        }
         guard !targets.isEmpty else {
             completion(.failure(FanError.failed("No fan targets provided")))
             return
@@ -365,8 +310,15 @@ final class FanController {
 
         do {
             try proc.run()
-            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            var outData = Data()
+            var errData = Data()
+            let group = DispatchGroup()
+            let readQ = DispatchQueue.global(qos: .userInitiated)
+            group.enter()
+            readQ.async { outData = outPipe.fileHandleForReading.readDataToEndOfFile(); group.leave() }
+            group.enter()
+            readQ.async { errData = errPipe.fileHandleForReading.readDataToEndOfFile(); group.leave() }
+            group.wait()
             proc.waitUntilExit()
 
             let outStr = String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

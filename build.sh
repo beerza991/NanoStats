@@ -6,8 +6,8 @@ cd "${0:A:h}"
 APP="build/NanoStats.app"
 ARCH="${ARCH:-$(uname -m)}"
 MIN_OS="14.0"
-VERSION="1.4"
-BUILD="5"
+VERSION="1.5"
+BUILD="6"
 UNIVERSAL=0
 RELEASE=0
 
@@ -28,13 +28,13 @@ if [[ "$UNIVERSAL" -eq 1 ]]; then
       -module-cache-path build/ModuleCache \
       -target "${a}-apple-macos${MIN_OS}" \
       -framework Cocoa -framework IOKit -framework ServiceManagement \
-      Sources/*.swift \
+      Shared/*.swift Sources/*.swift \
       -o "build/NanoStats_${a}"
     swiftc -O -parse-as-library \
       -module-cache-path build/ModuleCache \
       -target "${a}-apple-macos${MIN_OS}" \
       -framework IOKit \
-      Helper/FanControl.swift \
+      Shared/*.swift Helper/FanControl.swift \
       -o "build/NanoStatsFan_${a}"
   done
   lipo -create -output "$APP/Contents/MacOS/NanoStats" build/NanoStats_arm64 build/NanoStats_x86_64
@@ -45,13 +45,13 @@ else
     -module-cache-path build/ModuleCache \
     -target "${ARCH}-apple-macos${MIN_OS}" \
     -framework Cocoa -framework IOKit -framework ServiceManagement \
-    Sources/*.swift \
+    Shared/*.swift Sources/*.swift \
     -o "$APP/Contents/MacOS/NanoStats"
   swiftc -O -parse-as-library \
     -module-cache-path build/ModuleCache \
     -target "${ARCH}-apple-macos${MIN_OS}" \
     -framework IOKit \
-    Helper/FanControl.swift \
+    Shared/*.swift Helper/FanControl.swift \
     -o "$APP/Contents/MacOS/NanoStatsFan"
 fi
 
@@ -75,7 +75,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>${MIN_OS}</string>
   <key>LSArchitecturePriority</key>
   <array>
-    <string>arm64</string>
+    <string>$(if [[ "$UNIVERSAL" -eq 1 || "$ARCH" == "arm64" ]]; then echo "arm64"; else echo "${ARCH}"; fi)</string>
   </array>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>

@@ -377,6 +377,7 @@ final class PingMonitor {
 
     /// Pings once on a background queue using native non-privileged ICMP socket (falling back to /sbin/ping).
     func ping(host: String, timeoutSeconds: Int, completion: @escaping (Double?) -> Void) {
+        dispatchPrecondition(condition: .onQueue(.main))
         guard !inFlight else { return }
         inFlight = true
         queue.async {

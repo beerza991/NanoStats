@@ -21,6 +21,7 @@ final class ProcessMonitor {
     private var inFlight = false
 
     func sampleAsync(completion: @escaping (ProcessSnapshot) -> Void) {
+        dispatchPrecondition(condition: .onQueue(.main))
         guard !inFlight else { return }
         inFlight = true
         queue.async {
@@ -241,6 +242,7 @@ final class BluetoothMonitor {
     private var cached: [BluetoothDeviceInfo] = []
 
     func sampleAsync(force: Bool = false, completion: @escaping ([BluetoothDeviceInfo]) -> Void) {
+        dispatchPrecondition(condition: .onQueue(.main))
         if !force && Date().timeIntervalSince(lastFetch) < 15 {
             completion(mergeHID(cached))
             return
