@@ -274,6 +274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             }
         }
 
+        let needMenuDisk = settings.menuDiskGraph || settings.menuDiskRead || settings.menuDiskWrite
         if detailed {
             netIface = NetworkMonitor.activeInterfaceInfo()
             if forceDetailed || dashboard.activeTab == 2 {
@@ -282,8 +283,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
                 if diskReadHist.count > historyMax { diskReadHist.removeFirst() }
                 diskWriteHist.append(diskSnap.writeBytesPerSec)
                 if diskWriteHist.count > historyMax { diskWriteHist.removeFirst() }
+            } else if needMenuDisk {
+                let (r, w) = diskMon.sampleRates()
+                diskSnap.readBytesPerSec = r
+                diskSnap.writeBytesPerSec = w
+                diskReadHist.append(r)
+                if diskReadHist.count > historyMax { diskReadHist.removeFirst() }
+                diskWriteHist.append(w)
+                if diskWriteHist.count > historyMax { diskWriteHist.removeFirst() }
             }
             pushDashboardUpdate()
+        } else if needMenuDisk {
+            let (r, w) = diskMon.sampleRates()
+            diskSnap.readBytesPerSec = r
+            diskSnap.writeBytesPerSec = w
+            diskReadHist.append(r)
+            if diskReadHist.count > historyMax { diskReadHist.removeFirst() }
+            diskWriteHist.append(w)
+            if diskWriteHist.count > historyMax { diskWriteHist.removeFirst() }
         }
 
         scheduleRedraw()
@@ -423,6 +440,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         if settings.menuNetGraph { for v in netHist.suffix(20) { h.combine(Int((v / 1024).rounded())) } }
         if settings.menuNetDown { h.combine(Fmt.rateShort(down, unit: settings.netUnit)) }
         if settings.menuNetUp { h.combine(Fmt.rateShort(up, unit: settings.netUnit)) }
+        h.combine(settings.menuDiskGraph); h.combine(settings.menuDiskRead); h.combine(settings.menuDiskWrite)
+        if settings.menuDiskGraph {
+            let rS = diskReadHist.suffix(20); let wS = diskWriteHist.suffix(20)
+            for (r, w) in zip(rS, wS) { h.combine(Int(((r + w) / 1024).rounded())) }
+        }
+        if settings.menuDiskRead { h.combine(Fmt.rateShort(diskSnap.readBytesPerSec, unit: .autoBytes)) }
+        if settings.menuDiskWrite { h.combine(Fmt.rateShort(diskSnap.writeBytesPerSec, unit: .autoBytes)) }
         return h.finalize()
     }
 
@@ -517,6 +541,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         case text(NSAttributedString, NSColor, Bool) // rightAlign
         case iconText(NSImage?, NSColor, NSAttributedString, NSColor)
         case twoLine(String, NSColor, String, NSColor, NSFont)
+        case fanTempTwoLine(NSColor, String, String, NSColor, NSFont)
         case spark([Double], NSColor, String, String?)
     }
 
@@ -612,11 +637,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         let showIn = settings.menuPowerIn && power.hasBattery && power.pluggedIn && power.adapterInW != nil
         let showUse = settings.menuPowerUse && power.systemW != nil
         if showIn && showUse, let inW = power.adapterInW, let sysW = power.systemW {
-            powerGroup.append(makeTwoLine("⚡\(fmtW(inW))", col(powerInColor), fmtW(sysW), col(powerUseColor), template: "⚡99.9W"))
+            powerGroup.append(makeTwoLine("⚡\(fmtW(inW))", col(powerInColor), fmtW(sysW), col(powerUseColor), template: "⚡99.9W", f: netSmall))
         } else if showIn, let inW = power.adapterInW {
-            powerGroup.append(makeText("⚡\(fmtW(inW))", col(powerInColor), template: "⚡99.9W"))
+            powerGroup.append(makeText("⚡\(fmtW(inW))", col(powerInColor), f: small, template: "⚡99.9W"))
         } else if showUse, let sysW = power.systemW {
-            powerGroup.append(makeText(fmtW(sysW), col(powerUseColor), template: "99.9W"))
+            powerGroup.append(makeText(fmtW(sysW), col(powerUseColor), f: small, template: "99.9W"))
         }
         if settings.menuPowerBatteryPct, let pct = power.percent {
             powerGroup.append(makeText("\(pct)%", power.charging ? col(powerInColor) : .labelColor, template: "100%"))
@@ -631,28 +656,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             let vStr = thermal.cpuC.map { String(format: "%.0f°", $0) }
             thermalGroup.append((.spark(cpuTempHist.map(norm), tc, "TMP", vStr), sparkW))
         }
-        if settings.menuTempCPU && settings.menuTempGPU {
-            let cStr = thermal.cpuC.map { String(format: "C%.0f°", $0) } ?? "C—"
-            let gStr = thermal.gpuC.map { String(format: "G%.0f°", $0) } ?? "G—"
-            let cc = thermal.cpuC.map { col(tempColor($0)) } ?? .labelColor
-            let gc = thermal.gpuC.map { col(tempColor($0)) } ?? .labelColor
-            thermalGroup.append(makeTwoLine(cStr, cc, gStr, gc, template: "C100°"))
-        } else if settings.menuTempCPU {
-            let cStr = thermal.cpuC.map { String(format: "%.0f°", $0) } ?? "—"
-            let cc = thermal.cpuC.map { col(tempColor($0)) } ?? .labelColor
-            thermalGroup.append(makeText(cStr, cc, template: "100°"))
-        } else if settings.menuTempGPU {
-            let gStr = thermal.gpuC.map { String(format: "G%.0f°", $0) } ?? "G—"
-            let gc = thermal.gpuC.map { col(tempColor($0)) } ?? .labelColor
-            thermalGroup.append(makeText(gStr, gc, template: "G100°"))
-        }
-        if settings.menuFanRPM, let rpm = thermal.maxFanRPM, (!settings.menuFanHideZero || rpm > 0) {
+        let showFanOnBar: Int? = {
+            guard settings.menuFanRPM, let rpm = thermal.maxFanRPM, (!settings.menuFanHideZero || rpm > 0) else { return nil }
+            return rpm
+        }()
+        let hasTempOnBar = settings.menuTempCPU || settings.menuTempGPU
+        if let rpm = showFanOnBar, hasTempOnBar {
             let maxR = thermal.fans.map(\.maxRpm).max() ?? 6000
             let fc = col(fanColor(rpm, maxRpm: maxR))
             let rpmStr = Fmt.rpmShort(rpm)
-            let a = NSAttributedString(string: rpmStr, attributes: [.font: font])
-            let w = 9 + max(ceil(a.size().width), measure("9.9", font))
-            thermalGroup.append((.iconText(fanSymbolBase, fc, a, rpm > 0 ? fc : .labelColor), w))
+            let tempStr: String
+            let tc: NSColor
+            if settings.menuTempCPU && settings.menuTempGPU {
+                let cPart = thermal.cpuC.map { String(format: "%.0f", $0) } ?? "—"
+                let gPart = thermal.gpuC.map { String(format: "%.0f°", $0) } ?? "—"
+                tempStr = "\(cPart)/\(gPart)"
+                tc = thermal.cpuC.map { col(tempColor($0)) } ?? .labelColor
+            } else if settings.menuTempCPU {
+                tempStr = thermal.cpuC.map { String(format: "%.0f°", $0) } ?? "—"
+                tc = thermal.cpuC.map { col(tempColor($0)) } ?? .labelColor
+            } else {
+                tempStr = thermal.gpuC.map { String(format: "G%.0f°", $0) } ?? "G—"
+                tc = thermal.gpuC.map { col(tempColor($0)) } ?? .labelColor
+            }
+            let topW = 8.5 + max(measure(rpmStr, small), measure("9.9", small))
+            let botTmpl = (settings.menuTempCPU && settings.menuTempGPU) ? "99/99°" : "100°"
+            let botW = max(measure(tempStr, small), measure(botTmpl, small))
+            thermalGroup.append((.fanTempTwoLine(fc, rpmStr, tempStr, tc, small), max(topW, botW)))
+        } else {
+            if settings.menuTempCPU && settings.menuTempGPU {
+                let cStr = thermal.cpuC.map { String(format: "C%.0f°", $0) } ?? "C—"
+                let gStr = thermal.gpuC.map { String(format: "G%.0f°", $0) } ?? "G—"
+                let cc = thermal.cpuC.map { col(tempColor($0)) } ?? .labelColor
+                let gc = thermal.gpuC.map { col(tempColor($0)) } ?? .labelColor
+                thermalGroup.append(makeTwoLine(cStr, cc, gStr, gc, template: "C100°"))
+            } else if settings.menuTempCPU {
+                let cStr = thermal.cpuC.map { String(format: "%.0f°", $0) } ?? "—"
+                let cc = thermal.cpuC.map { col(tempColor($0)) } ?? .labelColor
+                thermalGroup.append(makeText(cStr, cc, template: "100°"))
+            } else if settings.menuTempGPU {
+                let gStr = thermal.gpuC.map { String(format: "G%.0f°", $0) } ?? "G—"
+                let gc = thermal.gpuC.map { col(tempColor($0)) } ?? .labelColor
+                thermalGroup.append(makeText(gStr, gc, template: "G100°"))
+            }
+            if let rpm = showFanOnBar {
+                let maxR = thermal.fans.map(\.maxRpm).max() ?? 6000
+                let fc = col(fanColor(rpm, maxRpm: maxR))
+                let rpmStr = Fmt.rpmShort(rpm)
+                let a = NSAttributedString(string: rpmStr, attributes: [.font: font])
+                let w = 9 + max(ceil(a.size().width), measure("9.9", font))
+                thermalGroup.append((.iconText(fanSymbolBase, fc, a, rpm > 0 ? fc : .labelColor), w))
+            }
         }
         if !thermalGroup.isEmpty { groups.append(thermalGroup) }
 
@@ -696,6 +750,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             netGroup.append(makeText("↑\(Fmt.rateShort(up, unit: netUnit))", col(netUpColor), f: netSmall, template: netUnit.menuTemplate))
         }
         if !netGroup.isEmpty { groups.append(netGroup) }
+
+        // ---- Disk
+        var diskGroup: [(Part, CGFloat)] = []
+        let dRead = diskSnap.readBytesPerSec
+        let dWrite = diskSnap.writeBytesPerSec
+        if settings.menuDiskGraph {
+            let rTail = Array(diskReadHist.suffix(20))
+            let wTail = Array(diskWriteHist.suffix(20))
+            let count = min(rTail.count, wTail.count)
+            let totalTail = (0..<count).map { rTail[$0] + wTail[$0] }
+            let dMax = max(1024 * 1024, totalTail.max() ?? 1)
+            diskGroup.append((.spark(totalTail.map { $0 / dMax }, col(.systemYellow), "DSK", Fmt.rateTiny(dRead + dWrite)), sparkW))
+        }
+        let diskTmpl = "R999M/s"
+        if settings.menuDiskRead && settings.menuDiskWrite {
+            diskGroup.append(makeTwoLine("R\(Fmt.rateShort(dRead, unit: .autoBytes))", col(.systemMint),
+                                         "W\(Fmt.rateShort(dWrite, unit: .autoBytes))", col(.systemOrange),
+                                         template: diskTmpl, f: netSmall))
+        } else if settings.menuDiskRead {
+            diskGroup.append(makeText("R\(Fmt.rateShort(dRead, unit: .autoBytes))", col(.systemMint), f: netSmall, template: diskTmpl))
+        } else if settings.menuDiskWrite {
+            diskGroup.append(makeText("W\(Fmt.rateShort(dWrite, unit: .autoBytes))", col(.systemOrange), f: netSmall, template: diskTmpl))
+        }
+        if !diskGroup.isEmpty { groups.append(diskGroup) }
 
         if groups.isEmpty {
             groups.append([makeText("PS", .labelColor, rightAlign: false)])
@@ -784,6 +862,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
                         let a1 = NSAttributedString(string: top, attributes: [.font: f, .foregroundColor: tc])
                         let a2 = NSAttributedString(string: bot, attributes: [.font: f, .foregroundColor: bc])
                         a1.draw(at: NSPoint(x: x + w - a1.size().width, y: height / 2))
+                        a2.draw(at: NSPoint(x: x + w - a2.size().width, y: height / 2 - a2.size().height + 1))
+                    case .fanTempTwoLine(let fc, let rpmStr, let tempStr, let tc, let f):
+                        let a1 = NSAttributedString(string: rpmStr, attributes: [.font: f, .foregroundColor: fc])
+                        let a2 = NSAttributedString(string: tempStr, attributes: [.font: f, .foregroundColor: tc])
+                        let s1 = a1.size()
+                        let iconSz = self.cachedFanSymbol(color: fc)?.size ?? NSSize(width: 7.5, height: 7.5)
+                        let topTotalW = iconSz.width + 1 + s1.width
+                        let topStartX = x + w - topTotalW
+                        let topY = height / 2
+                        if let img = self.cachedFanSymbol(color: fc) {
+                            img.draw(in: NSRect(x: topStartX, y: topY + (s1.height - iconSz.height) / 2, width: iconSz.width, height: iconSz.height))
+                        }
+                        a1.draw(at: NSPoint(x: topStartX + iconSz.width + 1, y: topY))
                         a2.draw(at: NSPoint(x: x + w - a2.size().width, y: height / 2 - a2.size().height + 1))
                     }
                     x += w
@@ -946,6 +1037,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
             .separator(),
             headerItem("Dropdown"),
             toggle("Show Network Card", "detailNet"),
+        ]))
+
+        menu.addItem(makeSubmenu("Disk", [
+            headerItem("Menu Bar"),
+            toggle("Show Sparkline Graph", "menuDiskGraph"),
+            toggle("Show Read Speed (R)", "menuDiskRead"),
+            toggle("Show Write Speed (W)", "menuDiskWrite"),
         ]))
 
         menu.addItem(makeSubmenu("Display & Presets", [

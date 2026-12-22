@@ -132,7 +132,8 @@ final class DiskMonitor {
         lastVolumesAt = .distantPast
     }
 
-    func sample() -> DiskSnapshot {
+    /// Lightweight read/write throughput poll for menu bar (skips mountedVolumes scan).
+    func sampleRates() -> (read: Double, write: Double) {
         let (rTotal, wTotal) = readBlockTotals()
         let now = ProcessInfo.processInfo.systemUptime
         var rRate = 0.0, wRate = 0.0
@@ -146,6 +147,11 @@ final class DiskMonitor {
         prevRead = rTotal
         prevWrite = wTotal
         prevTime = now
+        return (rRate, wRate)
+    }
+
+    func sample() -> DiskSnapshot {
+        let (rRate, wRate) = sampleRates()
 
         if cachedVolumes.isEmpty || Date().timeIntervalSince(lastVolumesAt) >= 10 {
             cachedVolumes = mountedVolumes()

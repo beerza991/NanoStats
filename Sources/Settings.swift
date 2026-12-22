@@ -78,6 +78,11 @@ final class Settings {
         "detailNet": true,
         "netUnit": NetworkUnit.autoBytes.rawValue,
 
+        // Disk
+        "menuDiskGraph": false,
+        "menuDiskRead": false,
+        "menuDiskWrite": false,
+
         // Display & General
         "showSparkLabels": true,
         "showSparkValues": true,
@@ -201,6 +206,11 @@ final class Settings {
         set { d.set(newValue.rawValue, forKey: "netUnit") }
     }
 
+    // Disk
+    var menuDiskGraph: Bool { get { d.bool(forKey: "menuDiskGraph") } set { d.set(newValue, forKey: "menuDiskGraph") } }
+    var menuDiskRead: Bool { get { d.bool(forKey: "menuDiskRead") } set { d.set(newValue, forKey: "menuDiskRead") } }
+    var menuDiskWrite: Bool { get { d.bool(forKey: "menuDiskWrite") } set { d.set(newValue, forKey: "menuDiskWrite") } }
+
     // Display & General
     var showSparkLabels: Bool { get { d.bool(forKey: "showSparkLabels") } set { d.set(newValue, forKey: "showSparkLabels") } }
     var showSparkValues: Bool { get { d.bool(forKey: "showSparkValues") } set { d.set(newValue, forKey: "showSparkValues") } }
@@ -233,6 +243,7 @@ final class Settings {
             menuTempGraph = false; menuTempCPU = true; menuTempGPU = false; menuFanRPM = true; menuFanHideZero = false
             menuRAMGraph = false; menuRAMPercent = true; menuRAMGB = false; menuRAMLabel = true
             menuNetGraph = false; menuNetDown = false; menuNetUp = false
+            menuDiskGraph = false; menuDiskRead = false; menuDiskWrite = false
 
         case .minimal:
             menuPingGraph = false; menuPingText = true
@@ -242,6 +253,7 @@ final class Settings {
             menuTempGraph = false; menuTempCPU = true; menuTempGPU = false; menuFanRPM = false; menuFanHideZero = false
             menuRAMGraph = false; menuRAMPercent = true; menuRAMGB = false; menuRAMLabel = false
             menuNetGraph = false; menuNetDown = false; menuNetUp = false
+            menuDiskGraph = false; menuDiskRead = false; menuDiskWrite = false
 
         case .graphsOnly:
             menuPingGraph = true; menuPingText = false
@@ -251,6 +263,7 @@ final class Settings {
             menuTempGraph = true; menuTempCPU = false; menuTempGPU = false; menuFanRPM = false; menuFanHideZero = false
             menuRAMGraph = true; menuRAMPercent = false; menuRAMGB = false; menuRAMLabel = false
             menuNetGraph = true; menuNetDown = false; menuNetUp = false
+            menuDiskGraph = true; menuDiskRead = false; menuDiskWrite = false
 
         case .full:
             menuPingGraph = true; menuPingText = true
@@ -260,6 +273,7 @@ final class Settings {
             menuTempGraph = true; menuTempCPU = true; menuTempGPU = true; menuFanRPM = true; menuFanHideZero = false
             menuRAMGraph = true; menuRAMPercent = true; menuRAMGB = true; menuRAMLabel = true
             menuNetGraph = true; menuNetDown = true; menuNetUp = true
+            menuDiskGraph = true; menuDiskRead = true; menuDiskWrite = true
             detailPing = true; detailPingGraph = true; detailPingStats = true
             detailCPU = true; detailCPUGraph = true; detailCPUPEGraph = true; detailCPUInfo = true
             detailGPU = true; detailGPUGraph = true; detailGPURenderTiler = true; detailGPUMem = true; detailGPUApp = true
@@ -697,7 +711,7 @@ final class CustomizeWindowController: NSWindowController {
             presetBar.bottomAnchor.constraint(equalTo: rightPane.bottomAnchor, constant: -10),
         ])
 
-        // Build all 9 pages
+        // Build all 10 pages
         let specs: [(PageMeta, NSView)] = [
             (PageMeta(title: "Ping", subtitle: "Latency bars, target host, and ping interval", symbol: "network"), buildPingPage()),
             (PageMeta(title: "CPU", subtitle: "CPU utilization and Apple Silicon P/E core clusters", symbol: "cpu"), buildCPUPage()),
@@ -706,6 +720,7 @@ final class CustomizeWindowController: NSWindowController {
             (PageMeta(title: "Temp & Fan", subtitle: "Thermal sensors and cooling fan RPM", symbol: "thermometer.medium"), buildThermalPage()),
             (PageMeta(title: "RAM", subtitle: "Unified memory usage and percentage", symbol: "memorychip"), buildRAMPage()),
             (PageMeta(title: "Network", subtitle: "Download/upload speeds and preferred units", symbol: "arrow.up.arrow.down"), buildNetPage()),
+            (PageMeta(title: "Disk", subtitle: "Storage read/write throughput and sparkline graph", symbol: "internaldrive"), buildDiskPage()),
             (PageMeta(title: "Display", subtitle: "Menu bar styling, sparkline overlays, and refresh rate", symbol: "slider.horizontal.3"), buildDisplayPage()),
             (PageMeta(title: "Updates", subtitle: "Version info and automatic GitHub Releases updates", symbol: "arrow.triangle.2.circlepath"), buildUpdatesPage()),
         ]
@@ -973,6 +988,16 @@ final class CustomizeWindowController: NSWindowController {
             ]),
             sectionBlock("DROPDOWN PANEL", rows: [
                 switchRow("Show Network Speeds (↓ / ↑) in Summary Card", "detailNet"),
+            ]),
+        ])
+    }
+
+    private func buildDiskPage() -> NSView {
+        pageStack([
+            sectionBlock("MENU BAR", rows: [
+                switchRow("Show Disk I/O Sparkline Graph", "menuDiskGraph"),
+                switchRow("Show Read Speed (R)", "menuDiskRead"),
+                switchRow("Show Write Speed (W)", "menuDiskWrite"),
             ]),
         ])
     }
