@@ -50,12 +50,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
     var pingTimer: Timer?, sysTimer: Timer?, extrasTimer: Timer?
     var popoverOpen = false
     var redrawScheduled = false
+    private var lastRedrawAt: TimeInterval = 0
+    private var lastStatusFingerprint: Int?
     var wakeWorkItem: DispatchWorkItem?
     private var sleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     let historyMax = 300
 
     private let fanSymbolBase = NSImage(systemSymbolName: "fan.fill", accessibilityDescription: nil)
+    private var fanSymbolCache: [NSColor: NSImage] = [:]
+    private let sparkShadow: NSShadow = {
+        let s = NSShadow()
+        s.shadowBlurRadius = 1.5
+        s.shadowOffset = .zero
+        s.shadowColor = NSColor.windowBackgroundColor.withAlphaComponent(0.85)
+        return s
+    }()
+    private let statusFont = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+    private let statusPingFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .medium)
+    private let statusSmallFont = NSFont.monospacedDigitSystemFont(ofSize: 8, weight: .medium)
+    private let statusNetSmallFont = NSFont.monospacedDigitSystemFont(ofSize: 7.5, weight: .medium)
+    private let sparkLabelFont = NSFont.systemFont(ofSize: 6.0, weight: .bold)
+    private let sparkLabelCompactFont = NSFont.systemFont(ofSize: 5.8, weight: .bold)
+    private let sparkValueFont = NSFont.monospacedDigitSystemFont(ofSize: 7.5, weight: .semibold)
+    private let gpuBadgeFont = NSFont.systemFont(ofSize: 8.5, weight: .bold)
 
     func applicationDidFinishLaunching(_ n: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -301,6 +319,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
 
     func renderNow() {
         redrawScheduled = false
+        lastStatusFingerprint = nil
+        lastRedrawAt = ProcessInfo.processInfo.systemUptime
         statusItem.button?.image = makeStatusImage()
         if popoverOpen { pushDashboardUpdate() }
     }
@@ -308,11 +328,86 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
     func scheduleRedraw() {
         guard !redrawScheduled else { return }
         redrawScheduled = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+        let now = ProcessInfo.processInfo.systemUptime
+        let minInterval: TimeInterval = popoverOpen ? 0.08 : 0.95
+        let elapsed = now - lastRedrawAt
+        let delay = max(0.08, minInterval - elapsed)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self = self, self.redrawScheduled else { return }
             self.redrawScheduled = false
+            self.lastRedrawAt = ProcessInfo.processInfo.systemUptime
+            let fp = self.statusFingerprint()
+            if self.lastStatusFingerprint == fp { return }
+            self.lastStatusFingerprint = fp
             self.statusItem.button?.image = self.makeStatusImage()
         }
+    }
+
+    private func cachedFanSymbol(color: NSColor) -> NSImage? {
+        if let cached = fanSymbolCache[color] { return cached }
+        guard let base = fanSymbolBase else { return nil }
+        let cfg = NSImage.SymbolConfiguration(pointSize: 7.5, weight: .medium).applying(.init(paletteColors: [color]))
+        guard let img = base.withSymbolConfiguration(cfg) else { return nil }
+        if fanSymbolCache.count > 16 { fanSymbolCache.removeAll() }
+        fanSymbolCache[color] = img
+        return img
+    }
+
+    private func statusFingerprint() -> Int {
+        var h = Hasher()
+        h.combine(NSApp.effectiveAppearance.name.rawValue)
+        h.combine(settings.useColors)
+        h.combine(settings.showMenuDividers)
+        h.combine(settings.showSparkLabels)
+        h.combine(settings.showSparkValues)
+        h.combine(settings.menuSpacing)
+        h.combine(settings.barCount)
+        h.combine(settings.netUnit.rawValue)
+
+        h.combine(settings.menuPingGraph)
+        h.combine(settings.menuPingText)
+        if settings.menuPingGraph || settings.menuPingText {
+            for s in samples.suffix(settings.barCount) {
+                switch s {
+                case .ok(let ms): h.combine(Int(ms.rounded()))
+                case .timeout: h.combine(-1)
+                }
+            }
+        }
+        h.combine(settings.menuCPUGraph); h.combine(settings.menuCPUPercent); h.combine(settings.menuCPUPE)
+        if settings.menuCPUGraph { for v in cpuHist.suffix(20) { h.combine(Int((v * 100).rounded())) } }
+        if settings.menuCPUPercent { h.combine(Int(((cpuHist.last ?? 0) * 100).rounded())) }
+        if settings.menuCPUPE {
+            h.combine(pCoreHist.last.map { Int(($0 * 100).rounded()) } ?? -1)
+            h.combine(eCoreHist.last.map { Int(($0 * 100).rounded()) } ?? -1)
+        }
+        h.combine(settings.menuGPUGraph); h.combine(settings.menuGPUPercent); h.combine(settings.menuGPUMem); h.combine(settings.menuGPUBadge)
+        if let g = activeGPU {
+            h.combine(g.id)
+            if settings.menuGPUGraph { for v in (gpuHist[g.id] ?? []).suffix(20) { h.combine(Int((v * 100).rounded())) } }
+            if settings.menuGPUPercent { h.combine(Int((g.utilization * 100).rounded())) }
+            if settings.menuGPUMem { h.combine(g.inUseMemoryBytes.map { Fmt.memShort($0) } ?? "") }
+        }
+        h.combine(settings.menuPowerGraph); h.combine(settings.menuPowerUse); h.combine(settings.menuPowerIn); h.combine(settings.menuPowerBatteryPct)
+        if settings.menuPowerGraph { for v in powerUseHist.suffix(20) { h.combine(Int(v.rounded())) } }
+        if settings.menuPowerUse { h.combine(power.systemW.map { Int(($0 * 10).rounded()) } ?? -1) }
+        if settings.menuPowerIn { h.combine(power.adapterInW.map { Int(($0 * 10).rounded()) } ?? -1) }
+        if settings.menuPowerBatteryPct { h.combine(power.percent ?? -1); h.combine(power.charging) }
+        h.combine(settings.menuTempGraph); h.combine(settings.menuTempCPU); h.combine(settings.menuTempGPU)
+        h.combine(settings.menuFanRPM); h.combine(settings.menuFanHideZero)
+        if settings.menuTempGraph { for v in cpuTempHist.suffix(20) { h.combine(Int(v.rounded())) } }
+        if settings.menuTempCPU { h.combine(thermal.cpuC.map { Int($0.rounded()) } ?? -1) }
+        if settings.menuTempGPU { h.combine(thermal.gpuC.map { Int($0.rounded()) } ?? -1) }
+        if settings.menuFanRPM { h.combine(thermal.maxFanRPM ?? -1) }
+        h.combine(settings.menuRAMGraph); h.combine(settings.menuRAMPercent); h.combine(settings.menuRAMGB); h.combine(settings.menuRAMLabel)
+        if settings.menuRAMGraph { for v in ramHist.suffix(20) { h.combine(Int((v * 100).rounded())) } }
+        if settings.menuRAMPercent { h.combine(memMon.total > 0 ? Int((ram / memMon.total * 100).rounded()) : 0) }
+        if settings.menuRAMGB { h.combine(Int((ram / 1_073_741_824 * 10).rounded())) }
+        h.combine(settings.menuNetGraph); h.combine(settings.menuNetDown); h.combine(settings.menuNetUp)
+        if settings.menuNetGraph { for v in netHist.suffix(20) { h.combine(Int((v / 1024).rounded())) } }
+        if settings.menuNetDown { h.combine(Fmt.rateShort(down, unit: settings.netUnit)) }
+        if settings.menuNetUp { h.combine(Fmt.rateShort(up, unit: settings.netUnit)) }
+        return h.finalize()
     }
 
     func pushDashboardUpdate(scrollToTop: Bool = false) {
@@ -411,10 +506,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
 
     func makeStatusImage() -> NSImage {
         let height: CGFloat = 22
-        let font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium)
-        let pingFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .medium)
-        let small = NSFont.monospacedDigitSystemFont(ofSize: 8, weight: .medium)
-        let netSmall = NSFont.monospacedDigitSystemFont(ofSize: 7.5, weight: .medium)
+        let font = statusFont
+        let pingFont = statusPingFont
+        let small = statusSmallFont
+        let netSmall = statusNetSmallFont
         let showSparkLabels = settings.showSparkLabels
         let showSparkValues = settings.showSparkValues
         let sparkW: CGFloat = showSparkValues ? 30 : 24
@@ -485,7 +580,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
                 gpuGroup.append(makeText(Fmt.memShort(mem), .secondaryLabelColor, f: small, template: "99.9G"))
             }
             if settings.menuGPUBadge {
-                gpuGroup.append(makeText(g.shortName, gc, f: NSFont.systemFont(ofSize: 8.5, weight: .bold), rightAlign: false))
+                gpuGroup.append(makeText(g.shortName, gc, f: gpuBadgeFont, rightAlign: false))
             }
         }
         if !gpuGroup.isEmpty { groups.append(gpuGroup) }
@@ -602,12 +697,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         let oks = pingSnapshot.compactMap { s -> Double? in if case .ok(let v) = s { return v }; return nil }
         let pingScale = max(100, oks.max() ?? 0)
 
-        let sparkShadow = NSShadow()
-        sparkShadow.shadowBlurRadius = 1.5
-        sparkShadow.shadowOffset = .zero
-        sparkShadow.shadowColor = NSColor.windowBackgroundColor.withAlphaComponent(0.85)
+        let shadow = sparkShadow
+        shadow.shadowColor = NSColor.windowBackgroundColor.withAlphaComponent(0.85)
+        let sLabelFont = showSparkValues ? sparkLabelCompactFont : sparkLabelFont
+        let sValueFont = sparkValueFont
 
-        let img = NSImage(size: NSSize(width: max(1, contentWidth), height: height), flipped: false) { _ in
+        let img = NSImage(size: NSSize(width: max(1, contentWidth), height: height), flipped: false) { [weak self] _ in
+            guard let self = self else { return false }
             var x: CGFloat = 0
             for (gIdx, grp) in groups.enumerated() {
                 if gIdx > 0 {
@@ -639,16 +735,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
                         drawSparkline(vals, in: r.insetBy(dx: 0.8, dy: 0.8), color: c, slots: 20, fill: true, lineWidth: 1.0)
                         if showSparkLabels {
                             NSAttributedString(string: label, attributes: [
-                                .font: NSFont.systemFont(ofSize: showSparkValues ? 5.8 : 6.0, weight: .bold),
+                                .font: sLabelFont,
                                 .foregroundColor: NSColor.labelColor.withAlphaComponent(0.75),
-                                .shadow: sparkShadow,
+                                .shadow: shadow,
                             ]).draw(at: NSPoint(x: r.minX + 2, y: r.maxY - 7.5))
                         }
                         if showSparkValues, let v = valStr {
                             let va = NSAttributedString(string: v, attributes: [
-                                .font: NSFont.monospacedDigitSystemFont(ofSize: 7.5, weight: .semibold),
+                                .font: sValueFont,
                                 .foregroundColor: NSColor.labelColor.withAlphaComponent(0.95),
-                                .shadow: sparkShadow,
+                                .shadow: shadow,
                             ])
                             let vsz = va.size()
                             va.draw(at: NSPoint(x: r.maxX - vsz.width - 2, y: r.minY + 0.5))
@@ -659,13 +755,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
                         let sz = m.size()
                         let drawX = rightAlign ? (x + w - sz.width) : x
                         m.draw(at: NSPoint(x: drawX, y: (height - sz.height) / 2))
-                    case .iconText(let base, let ic, let a, let tc):
-                        if let base = base {
-                            let cfg = NSImage.SymbolConfiguration(pointSize: 7.5, weight: .medium).applying(.init(paletteColors: [ic]))
-                            if let img = base.withSymbolConfiguration(cfg) {
-                                let isz = img.size
-                                img.draw(in: NSRect(x: x, y: (height - isz.height) / 2, width: isz.width, height: isz.height))
-                            }
+                    case .iconText(_, let ic, let a, let tc):
+                        if let img = self.cachedFanSymbol(color: ic) {
+                            let isz = img.size
+                            img.draw(in: NSRect(x: x, y: (height - isz.height) / 2, width: isz.width, height: isz.height))
                         }
                         let m = NSMutableAttributedString(attributedString: a)
                         m.addAttribute(.foregroundColor, value: tc, range: NSRange(location: 0, length: m.length))
