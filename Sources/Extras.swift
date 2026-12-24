@@ -243,12 +243,12 @@ final class BluetoothMonitor {
 
     func sampleAsync(force: Bool = false, completion: @escaping ([BluetoothDeviceInfo]) -> Void) {
         dispatchPrecondition(condition: .onQueue(.main))
-        if !force && Date().timeIntervalSince(lastFetch) < 15 {
-            completion(mergeHID(cached))
-            return
-        }
-        guard !inFlight else {
-            completion(mergeHID(cached))
+        let snapshot = cached
+        if (!force && Date().timeIntervalSince(lastFetch) < 15) || inFlight {
+            queue.async {
+                let merged = self.mergeHID(snapshot)
+                DispatchQueue.main.async { completion(merged) }
+            }
             return
         }
         inFlight = true

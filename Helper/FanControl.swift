@@ -2,23 +2,263 @@ import Foundation
 import IOKit
 import Darwin
 
-@_silgen_name("proc_pidpath")
-private func proc_pidpath(_ pid: Int32, _ buffer: UnsafeMutableRawPointer, _ buffersize: UInt32) -> Int32
+// MARK: - XPC Fan Daemon Engine
 
-// MARK: - Curve Config JSON
+final class FanDaemonEngine: NSObject, FanXPCProtocol {
+    private enum Mode {
+        case auto
+        case manual([Int: Int])
+        case curve(FanCurvePayload)
+    }
 
-struct DaemonConfig: Codable {
-    var mode: String             // "curve", "manual", "auto", "stop"
-    var sensor: String?          // "cpu", "gpu", "max"
-    var startTemp: Double?
-    var maxTemp: Double?
-    var minRpm: Int?
-    var maxRpm: Int?
-    var silentBelowStart: Bool?
-    var manualTargets: [String: Int]?
+    private let smc: SMC
+    private let fanCount: Int
+    private let hwLimits: [(min: Int, max: Int)]
+    private let tempReader: SMCSensorMap
+    private let queue = DispatchQueue(label: "nanostats.fan.engine", qos: .userInitiated)
+
+    private var timer: DispatchSourceTimer?
+    private var mode: Mode = .auto
+    private var tempHist: [Double] = []
+    private var curveEngaged = false
+    private var lastWrittenTargets: [Int: Int] = [:]
+    private var lastManualSig = ""
+
+    init(smc: SMC, fanCount: Int) {
+        self.smc = smc
+        self.fanCount = fanCount
+        var limits: [(Int, Int)] = []
+        for i in 0..<fanCount {
+            let mn = max(800, Int((smc.read("F\(i)Mn") ?? 1000).rounded()))
+            let mx = max(mn, Int((smc.read("F\(i)Mx") ?? 6500).rounded()))
+            limits.append((mn, mx))
+        }
+        self.hwLimits = limits
+        self.tempReader = SMCSensorMap(smc: smc)
+        super.init()
+    }
+
+    func startLoop() {
+        queue.async {
+            guard self.timer == nil else { return }
+            let t = DispatchSource.makeTimerSource(queue: self.queue)
+            t.schedule(deadline: .now() + 1.4, repeating: 1.4, leeway: .milliseconds(100))
+            t.setEventHandler { [weak self] in self?.tick() }
+            t.resume()
+            self.timer = t
+        }
+    }
+
+    func restoreAutoSync() {
+        queue.sync {
+            self.mode = .auto
+            self.curveEngaged = false
+            self.lastWrittenTargets = [:]
+            self.lastManualSig = ""
+            self.tempHist.removeAll()
+            _ = FanControlCLI.restoreAuto(smc: self.smc, fanCount: self.fanCount)
+        }
+    }
+
+    // MARK: FanXPCProtocol
+
+    func getStatus(reply: @escaping (NSDictionary?, String?) -> Void) {
+        queue.async {
+            var dict: [String: Any] = [
+                "ftst": Int((self.smc.read("Ftst") ?? 0).rounded()),
+                "fans": self.fanCount,
+            ]
+            if let cpu = self.tempReader.readCPU(smc: self.smc) { dict["cpu"] = cpu }
+            if let gpu = self.tempReader.readGPU(smc: self.smc) { dict["gpu"] = gpu }
+            switch self.mode {
+            case .auto:   dict["mode"] = "auto"
+            case .manual: dict["mode"] = "manual"
+            case .curve:  dict["mode"] = "curve"
+            }
+            reply(dict as NSDictionary, nil)
+        }
+    }
+
+    func setAuto(reply: @escaping (Bool, String?) -> Void) {
+        queue.async {
+            self.mode = .auto
+            self.curveEngaged = false
+            self.lastWrittenTargets = [:]
+            self.lastManualSig = ""
+            self.tempHist.removeAll()
+            let res = FanControlCLI.restoreAuto(smc: self.smc, fanCount: self.fanCount)
+            reply(res.ok, res.error)
+        }
+    }
+
+    func setManual(targets: NSDictionary, reply: @escaping (Bool, String?) -> Void) {
+        queue.async {
+            var parsed: [Int: Int] = [:]
+            for (k, v) in targets {
+                let idx: Int?
+                if let ks = k as? String { idx = Int(ks) }
+                else if let kn = k as? NSNumber { idx = kn.intValue }
+                else { idx = nil }
+                if let i = idx, i >= 0, i < self.fanCount, let rpm = (v as? NSNumber)?.intValue {
+                    parsed[i] = rpm
+                }
+            }
+            guard !parsed.isEmpty else {
+                reply(false, "No valid fan targets")
+                return
+            }
+            let res = FanControlCLI.applyManualTargets(smc: self.smc, fanCount: self.fanCount, targets: parsed)
+            if res.ok {
+                self.mode = .manual(res.clamped)
+                self.lastWrittenTargets = res.clamped
+                self.lastManualSig = res.clamped.keys.sorted().map { "\($0):\(res.clamped[$0]!)" }.joined(separator: ",")
+                self.curveEngaged = true
+            }
+            reply(res.ok, res.error)
+        }
+    }
+
+    func applyCurve(configData: Data, reply: @escaping (Bool, String?) -> Void) {
+        queue.async {
+            guard let cfg = try? JSONDecoder().decode(FanCurvePayload.self, from: configData) else {
+                reply(false, "Invalid curve configuration payload")
+                return
+            }
+            self.mode = .curve(cfg)
+            self.lastManualSig = ""
+            self.applyCurveStep(cfg, forceWrite: true)
+            reply(true, nil)
+        }
+    }
+
+    func stopAndRestore(reply: @escaping (Bool, String?) -> Void) {
+        setAuto(reply: reply)
+    }
+
+    // MARK: Periodic Control Loop
+
+    private func tick() {
+        switch mode {
+        case .auto:
+            break
+        case .manual(let targets):
+            let sig = targets.keys.sorted().map { "\($0):\(targets[$0]!)" }.joined(separator: ",")
+            let drifted = targets.keys.contains { Int((smc.read("F\($0)Md") ?? -1).rounded()) != 1 }
+            if sig != lastManualSig || drifted {
+                let res = FanControlCLI.applyManualTargets(smc: smc, fanCount: fanCount, targets: targets)
+                if res.ok {
+                    lastManualSig = sig
+                    lastWrittenTargets = res.clamped
+                    curveEngaged = true
+                }
+            }
+        case .curve(let cfg):
+            applyCurveStep(cfg, forceWrite: false)
+        }
+    }
+
+    private func applyCurveStep(_ cfg: FanCurvePayload, forceWrite: Bool) {
+        let cpu = tempReader.readCPU(smc: smc)
+        let gpu = tempReader.readGPU(smc: smc)
+        let rawTemp: Double?
+        switch cfg.sensor {
+        case "gpu": rawTemp = gpu ?? cpu
+        case "max": rawTemp = [cpu, gpu].compactMap { $0 }.max()
+        default:    rawTemp = cpu ?? gpu
+        }
+        guard let rt = rawTemp else { return }
+
+        tempHist.append(rt)
+        if tempHist.count > 3 { tempHist.removeFirst() }
+        let smoothTemp = tempHist.reduce(0, +) / Double(tempHist.count)
+
+        let startT = min(85, max(35, cfg.startTemp))
+        let maxT = min(95, max(startT + 5, cfg.maxTemp))
+
+        // Emergency thermal override at >= 95°C
+        if smoothTemp >= 95.0 {
+            var emergency: [Int: Int] = [:]
+            for i in 0..<fanCount { emergency[i] = hwLimits[i].max }
+            let drifted = (0..<fanCount).contains { Int((smc.read("F\($0)Md") ?? -1).rounded()) != 1 }
+            let needsWrite = forceWrite || !curveEngaged || emergency.contains { abs($0.value - (lastWrittenTargets[$0.key] ?? -1)) >= 50 } || drifted
+            if needsWrite {
+                let res = FanControlCLI.applyManualTargets(smc: smc, fanCount: fanCount, targets: emergency)
+                if res.ok { curveEngaged = true; lastWrittenTargets = res.clamped }
+            }
+            return
+        }
+
+        // Hysteresis below Start Temp
+        if cfg.silentBelowStart && ((!curveEngaged && smoothTemp < startT) || (curveEngaged && smoothTemp <= startT - 4.0)) {
+            if curveEngaged || Int((smc.read("Ftst") ?? 0).rounded()) == 1 {
+                _ = FanControlCLI.restoreAuto(smc: smc, fanCount: fanCount)
+                curveEngaged = false
+                lastWrittenTargets = [:]
+            }
+            return
+        }
+
+        let frac = min(1.0, max(0.0, (smoothTemp - startT) / max(5.0, maxT - startT)))
+        var desired: [Int: Int] = [:]
+        for i in 0..<fanCount {
+            let hw = hwLimits[i]
+            let minR = cfg.minRpm > 0 ? min(hw.max, max(hw.min, cfg.minRpm)) : hw.min
+            let maxR = cfg.maxRpm > 0 ? min(hw.max, max(minR, cfg.maxRpm)) : hw.max
+            let raw = Double(minR) + Double(maxR - minR) * frac
+            desired[i] = min(maxR, max(minR, Int((raw / 50.0).rounded() * 50.0)))
+        }
+
+        let drifted = (0..<fanCount).contains { Int((smc.read("F\($0)Md") ?? -1).rounded()) != 1 }
+        let changedEnough = desired.contains { abs($0.value - (lastWrittenTargets[$0.key] ?? -9999)) >= 75 }
+        if forceWrite || !curveEngaged || drifted || changedEnough {
+            let res = FanControlCLI.applyManualTargets(smc: smc, fanCount: fanCount, targets: desired)
+            if res.ok {
+                curveEngaged = true
+                lastWrittenTargets = res.clamped
+            }
+        }
+    }
 }
 
-// MARK: - CLI & Daemon
+final class FanXPCDelegate: NSObject, NSXPCListenerDelegate {
+    private let engine: FanDaemonEngine
+    private let clientLock = NSLock()
+    private var activeClients = 0
+
+    init(engine: FanDaemonEngine) {
+        self.engine = engine
+    }
+
+    func listener(_ listener: NSXPCListener, shouldAcceptNewConnection newConnection: NSXPCConnection) -> Bool {
+        // Validate peer code signing requirement against audit token (macOS 13+).
+        // Note: For Developer ID builds, tighten to:
+        // "identifier \"\(FanXPCConstants.clientBundleID)\" and anchor apple generic and certificate leaf[subject.OU] = \"<TEAM_ID>\""
+        newConnection.setCodeSigningRequirement("identifier \"\(FanXPCConstants.clientBundleID)\"")
+
+        newConnection.exportedInterface = NSXPCInterface(with: FanXPCProtocol.self)
+        newConnection.exportedObject = engine
+
+        clientLock.lock()
+        activeClients += 1
+        clientLock.unlock()
+
+        newConnection.invalidationHandler = { [weak self] in
+            guard let self = self else { return }
+            self.clientLock.lock()
+            self.activeClients = max(0, self.activeClients - 1)
+            let remaining = self.activeClients
+            self.clientLock.unlock()
+            if remaining == 0 {
+                self.engine.restoreAutoSync()
+            }
+        }
+
+        newConnection.resume()
+        return true
+    }
+}
+
+// MARK: - CLI & XPC Entry
 
 @main
 enum FanControlCLI {
@@ -88,26 +328,52 @@ enum FanControlCLI {
                     let curTarget = Int((smc.read("F\(i)Tg") ?? -1).rounded())
                     return curMode == 1 && abs(curTarget - rpm) <= 120
                 }
-                if settled {
-                    return (true, clamped, nil)
-                }
+                if settled { return (true, clamped, nil) }
             }
             if attempt < 29 { usleep(100_000) }
         }
         return (false, clamped, lastErr ?? "SMC did not retain manual fan target")
     }
 
+    private static func runXPCServer(smc: SMC, fanCount: Int) -> Never {
+        signal(SIGTERM, SIG_IGN)
+        signal(SIGINT, SIG_IGN)
+
+        let engine = FanDaemonEngine(smc: smc, fanCount: fanCount)
+        engine.startLoop()
+
+        let sigQueue = DispatchQueue(label: "nanostats.fan.signals", qos: .userInitiated)
+        let shutdown: () -> Never = {
+            engine.restoreAutoSync()
+            exit(0)
+        }
+        let sigTerm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: sigQueue)
+        sigTerm.setEventHandler { shutdown() }
+        sigTerm.resume()
+        let sigInt = DispatchSource.makeSignalSource(signal: SIGINT, queue: sigQueue)
+        sigInt.setEventHandler { shutdown() }
+        sigInt.resume()
+
+        let delegate = FanXPCDelegate(engine: engine)
+        let listener = NSXPCListener(machServiceName: FanXPCConstants.machServiceName)
+        listener.delegate = delegate
+        listener.resume()
+
+        dispatchMain()
+    }
+
     static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
-        guard let cmd = args.first else {
-            fail("Usage: NanoStatsFan <status | auto | set ... | daemon ...>")
-        }
-        guard let smc = SMC() else {
-            fail("AppleSMC service unavailable")
-        }
+        guard let smc = SMC() else { fail("AppleSMC service unavailable") }
         let fanCount = max(0, min(8, Int((smc.read("FNum") ?? 0).rounded())))
 
-        switch cmd {
+        // Launchd with BundleProgram invokes with no args (or --xpc if ProgramArguments is used)
+        if args.isEmpty || args.first == "--xpc" {
+            guard fanCount > 0 else { fail("No fans found on this Mac") }
+            runXPCServer(smc: smc, fanCount: fanCount)
+        }
+
+        switch args[0] {
         case "status":
             let ftst = Int((smc.read("Ftst") ?? 0).rounded())
             let temps = SMCSensorMap(smc: smc)
@@ -156,189 +422,8 @@ enum FanControlCLI {
                 fail(res.error ?? "Failed")
             }
 
-        case "daemon":
-            guard fanCount > 0 else { fail("No fans found on this Mac") }
-            guard args.count >= 4 else {
-                fail("Usage: NanoStatsFan daemon <configPath> <pidPath> <parentPid>")
-            }
-            runDaemon(smc: smc, fanCount: fanCount, configPath: args[1], pidPath: args[2], parentPid: Int32(args[3]) ?? 0)
-
         default:
-            fail("Unknown command '\(cmd)'.")
-        }
-    }
-
-    // MARK: Curve Daemon
-
-    private static func processPath(pid: Int32) -> String? {
-        var buf = [CChar](repeating: 0, count: 4096)
-        let n = proc_pidpath(pid, &buf, UInt32(buf.count))
-        guard n > 0 else { return nil }
-        return String(cString: buf)
-    }
-
-    private static func isParentAlive(parentPid: Int32, expectedPath: String?) -> Bool {
-        guard parentPid > 1 else { return true }
-        if kill(parentPid, 0) != 0 && errno == ESRCH {
-            return false
-        }
-        // Guard against PID reuse if the parent crashed and macOS reassigned the PID.
-        if let expected = expectedPath, let current = processPath(pid: parentPid), current != expected {
-            return false
-        }
-        return true
-    }
-
-    private static func runDaemon(smc: SMC, fanCount: Int, configPath: String, pidPath: String, parentPid: Int32) {
-        signal(SIGTERM, SIG_IGN)
-        signal(SIGINT, SIG_IGN)
-
-        let expectedParentPath = parentPid > 1 ? processPath(pid: parentPid) : nil
-
-        let fm = FileManager.default
-        let pidStr = "\(ProcessInfo.processInfo.processIdentifier)\n"
-        try? pidStr.write(toFile: pidPath, atomically: true, encoding: .utf8)
-        chmod(pidPath, 0o644)
-
-        let cleanupAndExit: () -> Never = {
-            _ = restoreAuto(smc: smc, fanCount: fanCount)
-            try? fm.removeItem(atPath: pidPath)
-            exit(0)
-        }
-
-        // Cache hardware min/max once
-        var hwLimits: [(min: Int, max: Int)] = []
-        for i in 0..<fanCount {
-            let mn = max(800, Int((smc.read("F\(i)Mn") ?? 1000).rounded()))
-            let mx = max(mn, Int((smc.read("F\(i)Mx") ?? 6500).rounded()))
-            hwLimits.append((mn, mx))
-        }
-        let tempReader = SMCSensorMap(smc: smc)
-
-        var lastMtime: Date?
-        var config = DaemonConfig(mode: "auto")
-        var tempHist: [Double] = []
-        var curveEngaged = false
-        var lastWrittenTargets: [Int: Int] = [:]
-        var lastManualSig = ""
-
-        func readConfigIfChanged() -> Bool {
-            let attrs = try? fm.attributesOfItem(atPath: configPath)
-            let mtime = attrs?[.modificationDate] as? Date
-            if lastMtime == nil || mtime != lastMtime {
-                if let data = fm.contents(atPath: configPath),
-                   let parsed = try? JSONDecoder().decode(DaemonConfig.self, from: data) {
-                    config = parsed
-                    lastMtime = mtime
-                    return true
-                }
-            }
-            return false
-        }
-
-        _ = readConfigIfChanged()
-
-        while true {
-            if !isParentAlive(parentPid: parentPid, expectedPath: expectedParentPath) {
-                cleanupAndExit()
-            }
-
-            let configChanged = readConfigIfChanged()
-
-            switch config.mode {
-            case "stop", "auto":
-                cleanupAndExit()
-
-            case "manual":
-                var targets: [Int: Int] = [:]
-                for (k, v) in config.manualTargets ?? [:] {
-                    if let idx = Int(k), idx >= 0, idx < fanCount { targets[idx] = v }
-                }
-                if !targets.isEmpty {
-                    let sig = targets.keys.sorted().map { "\($0):\(targets[$0]!)" }.joined(separator: ",")
-                    let drifted = targets.keys.contains { Int((smc.read("F\($0)Md") ?? -1).rounded()) != 1 }
-                    if configChanged || sig != lastManualSig || drifted {
-                        let res = applyManualTargets(smc: smc, fanCount: fanCount, targets: targets)
-                        if res.ok {
-                            lastManualSig = sig
-                            lastWrittenTargets = res.clamped
-                            curveEngaged = true
-                        }
-                    }
-                }
-
-            case "curve":
-                lastManualSig = ""
-                let cpu = tempReader.readCPU(smc: smc)
-                let gpu = tempReader.readGPU(smc: smc)
-                let rawTemp: Double?
-                switch config.sensor ?? "cpu" {
-                case "gpu": rawTemp = gpu ?? cpu
-                case "max": rawTemp = [cpu, gpu].compactMap { $0 }.max()
-                default:    rawTemp = cpu ?? gpu
-                }
-
-                if let rt = rawTemp {
-                    tempHist.append(rt)
-                    if tempHist.count > 3 { tempHist.removeFirst() }
-                    let smoothTemp = tempHist.reduce(0, +) / Double(tempHist.count)
-
-                    let startT = min(85, max(35, config.startTemp ?? 55))
-                    let maxT = min(95, max(startT + 5, config.maxTemp ?? 85))
-                    let silentBelow = config.silentBelowStart ?? true
-
-                    // Emergency thermal override at >= 95°C
-                    if smoothTemp >= 95.0 {
-                        var emergency: [Int: Int] = [:]
-                        for i in 0..<fanCount { emergency[i] = hwLimits[i].max }
-                        let drifted = (0..<fanCount).contains { Int((smc.read("F\($0)Md") ?? -1).rounded()) != 1 }
-                        let needsWrite = configChanged || !curveEngaged || emergency.contains { abs(($0.value) - (lastWrittenTargets[$0.key] ?? -1)) >= 50 } || drifted
-                        if needsWrite {
-                            let res = applyManualTargets(smc: smc, fanCount: fanCount, targets: emergency)
-                            if res.ok { curveEngaged = true; lastWrittenTargets = res.clamped }
-                        }
-                    } else if silentBelow && ((!curveEngaged && smoothTemp < startT) || (curveEngaged && smoothTemp <= startT - 4.0)) {
-                        if curveEngaged || Int((smc.read("Ftst") ?? 0).rounded()) == 1 {
-                            _ = restoreAuto(smc: smc, fanCount: fanCount)
-                            curveEngaged = false
-                            lastWrittenTargets = [:]
-                        }
-                    } else {
-                        let frac = min(1.0, max(0.0, (smoothTemp - startT) / max(5.0, maxT - startT)))
-                        var desired: [Int: Int] = [:]
-                        for i in 0..<fanCount {
-                            let hw = hwLimits[i]
-                            let minR = (config.minRpm ?? 0) > 0 ? min(hw.max, max(hw.min, config.minRpm!)) : hw.min
-                            let maxR = (config.maxRpm ?? 0) > 0 ? min(hw.max, max(minR, config.maxRpm!)) : hw.max
-                            let raw = Double(minR) + Double(maxR - minR) * frac
-                            let snapped = min(maxR, max(minR, Int((raw / 50.0).rounded() * 50.0)))
-                            desired[i] = snapped
-                        }
-
-                        let drifted = (0..<fanCount).contains { Int((smc.read("F\($0)Md") ?? -1).rounded()) != 1 }
-                        let changedEnough = desired.contains { abs($0.value - (lastWrittenTargets[$0.key] ?? -9999)) >= 75 }
-                        if configChanged || !curveEngaged || drifted || changedEnough {
-                            let res = applyManualTargets(smc: smc, fanCount: fanCount, targets: desired)
-                            if res.ok {
-                                curveEngaged = true
-                                lastWrittenTargets = res.clamped
-                            }
-                        }
-                    }
-                }
-
-            default:
-                break
-            }
-
-            // Sleep 1.4s in 200ms slices so config changes / parent exit react rapidly.
-            for _ in 0..<7 {
-                usleep(200_000)
-                if !isParentAlive(parentPid: parentPid, expectedPath: expectedParentPath) {
-                    cleanupAndExit()
-                }
-                if readConfigIfChanged() { break }
-            }
+            fail("Unknown command '\(args[0])'. Usage: NanoStatsFan [--xpc | status | auto | set ...]")
         }
     }
 }

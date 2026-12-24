@@ -1,4 +1,5 @@
 import Cocoa
+import CryptoKit
 
 // MARK: - GitHub Release Updater
 
@@ -12,11 +13,13 @@ final class Updater: NSObject {
         let name: String
         let browserDownloadURL: String
         let size: Int64?
+        let digest: String?
 
         enum CodingKeys: String, CodingKey {
             case name
             case browserDownloadURL = "browser_download_url"
             case size
+            case digest
         }
     }
 
@@ -107,6 +110,7 @@ final class Updater: NSObject {
     private var progressBar: NSProgressIndicator?
     private var progressLabel: NSTextField?
     private var downloadingRelease: ReleaseInfo?
+    private var downloadingAsset: ReleaseAsset?
 
     var onStateChanged: ((State) -> Void)?
     private(set) var state: State = .idle {
@@ -319,6 +323,7 @@ final class Updater: NSObject {
         downloadSession?.invalidateAndCancel()
         downloadSession = nil
         downloadingRelease = release
+        downloadingAsset = release.preferredZipAsset
         state = .downloading(version: release.versionString, progress: 0)
         showProgressWindow(version: release.versionString)
 
@@ -404,11 +409,24 @@ final class Updater: NSObject {
         downloadSession?.invalidateAndCancel()
         downloadSession = nil
         downloadingRelease = nil
+        downloadingAsset = nil
         hideProgressWindow()
         state = .idle
     }
 
-    private func installFromZip(workDir: URL, zipDest: URL, version: String) {
+    private static func verifySHA256(fileURL: URL, expectedDigest: String?) throws {
+        guard let raw = expectedDigest?.trimmingCharacters(in: .whitespacesAndNewlines),
+              raw.lowercased().hasPrefix("sha256:") else { return }
+        let expected = String(raw.dropFirst("sha256:".count)).lowercased()
+        let data = try Data(contentsOf: fileURL, options: .mappedIfSafe)
+        let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        guard actual == expected else {
+            throw NSError(domain: "NanoStatsUpdater", code: 5,
+                          userInfo: [NSLocalizedDescriptionKey: "Downloaded archive SHA-256 checksum mismatch."])
+        }
+    }
+
+    private func installFromZip(workDir: URL, zipDest: URL, version: String, expectedDigest: String?) {
         progressLabel?.stringValue = "Installing NanoStats v\(version)…"
         progressBar?.isIndeterminate = true
         progressBar?.startAnimation(nil)
@@ -420,6 +438,7 @@ final class Updater: NSObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
                 try fm.createDirectory(at: extractDir, withIntermediateDirectories: true)
+                try Self.verifySHA256(fileURL: zipDest, expectedDigest: expectedDigest)
 
                 // Extract using ditto (preserves macOS bundle metadata, symlinks, permissions)
                 let ditto = Process()
@@ -455,12 +474,16 @@ final class Updater: NSObject {
                     throw NSError(domain: "NanoStatsUpdater", code: 4, userInfo: [NSLocalizedDescriptionKey: "Downloaded app bundle failed code signature verification."])
                 }
 
-                // Remove quarantine attribute if present
-                let xattr = Process()
-                xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
-                xattr.arguments = ["-dr", "com.apple.quarantine", newApp.path]
-                try? xattr.run()
-                xattr.waitUntilExit()
+                // Verify bundle identifier matches current app
+                guard let expectedID = Bundle.main.bundleIdentifier,
+                      let newID = Bundle(url: newApp)?.bundleIdentifier else {
+                    throw NSError(domain: "NanoStatsUpdater", code: 6,
+                                  userInfo: [NSLocalizedDescriptionKey: "Could not verify downloaded bundle identifier."])
+                }
+                guard newID == expectedID else {
+                    throw NSError(domain: "NanoStatsUpdater", code: 6,
+                                  userInfo: [NSLocalizedDescriptionKey: "Bundle identifier mismatch (\(newID))."])
+                }
 
                 // Verify target directory is writable before replacing
                 let targetParent = targetApp.deletingLastPathComponent()
@@ -486,23 +509,38 @@ final class Updater: NSObject {
                 let scriptURL = workDir.appendingPathComponent("install.sh")
                 let script = """
                 #!/bin/sh
+                set -e
                 PID="$1"
                 NEW_APP="$2"
                 TARGET_APP="$3"
                 WORK_DIR="$4"
+                STAGING="${TARGET_APP}.new"
+                BACKUP="${TARGET_APP}.bak"
 
                 while kill -0 "$PID" 2>/dev/null; do
                   sleep 0.2
                 done
-
                 sleep 0.3
-                if [ -d "$NEW_APP" ]; then
-                  rm -rf "$TARGET_APP"
-                  /usr/bin/ditto "$NEW_APP" "$TARGET_APP"
-                  /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
-                  /usr/bin/open "$TARGET_APP"
+
+                cleanup() { rm -rf "$WORK_DIR"; }
+                trap cleanup EXIT
+
+                [ -d "$NEW_APP" ] || exit 1
+                rm -rf "$STAGING" "$BACKUP"
+                /usr/bin/ditto "$NEW_APP" "$STAGING"
+                /usr/bin/xattr -dr com.apple.quarantine "$STAGING" 2>/dev/null || true
+
+                if [ -d "$TARGET_APP" ]; then
+                  mv "$TARGET_APP" "$BACKUP"
                 fi
-                rm -rf "$WORK_DIR"
+                if mv "$STAGING" "$TARGET_APP"; then
+                  rm -rf "$BACKUP"
+                  /usr/bin/open "$TARGET_APP"
+                else
+                  [ -d "$BACKUP" ] && mv "$BACKUP" "$TARGET_APP"
+                  rm -rf "$STAGING"
+                  exit 1
+                fi
                 """
                 try script.write(to: scriptURL, atomically: true, encoding: .utf8)
                 try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
@@ -604,7 +642,7 @@ extension Updater: URLSessionDownloadDelegate {
             return
         }
 
-        installFromZip(workDir: workDir, zipDest: zipDest, version: version)
+        installFromZip(workDir: workDir, zipDest: zipDest, version: version, expectedDigest: downloadingAsset?.digest)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {

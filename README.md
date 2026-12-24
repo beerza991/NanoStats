@@ -1,6 +1,6 @@
 # NanoStats
 
-Native Apple Silicon (`arm64`, macOS 14.0+) ultra-lightweight macOS menu bar system monitor, real-time ICMP ping monitor, and temperature-curve SMC fan controller.
+Native Apple Silicon (`arm64`, macOS 13.0+) ultra-lightweight macOS menu bar system monitor, real-time ICMP ping monitor, and temperature-curve SMC fan controller.
 
 ## Highlights
 
@@ -15,8 +15,10 @@ Native Apple Silicon (`arm64`, macOS 14.0+) ultra-lightweight macOS menu bar sys
 
 ## Requirements
 
-- macOS 14.0 or later (Apple Silicon native; optional `--universal` build supported)
+- macOS 13.0 or later (Apple Silicon native; optional `--universal` build supported)
 - Xcode Command Line Tools (`swiftc` — no full Xcode installation required)
+- Administrator privileges (Touch ID / password) when using Manual Fan Control or Auto Fan Curve (`NanoStatsFan` writes to AppleSMC)
+- First time using Fan Control: approve the `NanoStats Fan Helper` daemon in System Settings → General → Login Items & Extensions (macOS prompts for admin authorization once)
 
 ## Build & Install
 
@@ -35,5 +37,6 @@ open /Applications/NanoStats.app
 ## Project Structure
 
 - `build.sh` — Builds `NanoStats.app` and `NanoStatsFan` helper using `swiftc` and ad-hoc signs the bundle.
-- `Sources/` — Main menu bar application (`main.swift`, `Monitors.swift`, `GPU.swift`, `Power.swift`, `Thermal.swift`, `Extras.swift`, `Settings.swift`, `Popover.swift`).
+- `Shared/SMC.swift` — Shared IOKit AppleSMC reader/writer and sensor discovery.
+- `Sources/` — Main menu bar application (`main.swift`, `Monitors.swift`, `GPU.swift`, `Power.swift`, `Thermal.swift`, `Extras.swift`, `Settings.swift`, `Popover.swift`, `Updater.swift`).
 - `Helper/FanControl.swift` — `NanoStatsFan` CLI & daemon for SMC manual fan speed and temperature-curve automation.

@@ -375,7 +375,13 @@ final class PingMonitor {
         queue.async { self.resolvedCache = nil }
     }
 
-    /// Pings once on a background queue using native non-privileged ICMP socket (falling back to /sbin/ping).
+    private enum ICMPResult {
+        case ok(Double)
+        case timeout
+        case unavailable
+    }
+
+    /// Pings once on a background queue using native non-privileged ICMP socket (falling back to /sbin/ping only if the socket is unavailable).
     func ping(host: String, timeoutSeconds: Int, completion: @escaping (Double?) -> Void) {
         dispatchPrecondition(condition: .onQueue(.main))
         guard !inFlight else { return }
@@ -383,7 +389,12 @@ final class PingMonitor {
         queue.async {
             self.seq &+= 1
             let s = self.seq
-            let result = self.runICMP(host: host, seq: s, timeout: timeoutSeconds) ?? PingMonitor.runProcess(host: host, timeout: timeoutSeconds)
+            let result: Double?
+            switch self.runICMP(host: host, seq: s, timeout: timeoutSeconds) {
+            case .ok(let ms):  result = ms
+            case .timeout:     result = nil
+            case .unavailable: result = PingMonitor.runProcess(host: host, timeout: timeoutSeconds)
+            }
             DispatchQueue.main.async {
                 self.inFlight = false
                 completion(result)
@@ -413,10 +424,10 @@ final class PingMonitor {
         return sin
     }
 
-    private func runICMP(host: String, seq: UInt16, timeout: Int) -> Double? {
-        guard PingMonitor.isValidHost(host), var addr = resolveIPv4(host) else { return nil }
+    private func runICMP(host: String, seq: UInt16, timeout: Int) -> ICMPResult {
+        guard PingMonitor.isValidHost(host), var addr = resolveIPv4(host) else { return .unavailable }
         let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)
-        guard fd >= 0 else { return nil }
+        guard fd >= 0 else { return .unavailable }
         defer { Darwin.close(fd) }
 
         let ident = UInt16(ProcessInfo.processInfo.processIdentifier & 0xFFFF)
@@ -447,31 +458,46 @@ final class PingMonitor {
                 }
             }
         }
-        guard sent == pkt.count else { return nil }
+        guard sent == pkt.count else { return .unavailable }
 
         let deadlineNs = t0 + UInt64(max(1, timeout)) * 1_000_000_000
         var recvBuf = [UInt8](repeating: 0, count: 512)
         while true {
             let nowNs = DispatchTime.now().uptimeNanoseconds
-            if nowNs >= deadlineNs { return nil }
+            if nowNs >= deadlineNs { return .timeout }
             let remMs = Int32(max(1, (deadlineNs - nowNs) / 1_000_000))
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             let pr = Darwin.poll(&pfd, 1, remMs)
-            if pr <= 0 { return nil }
+            if pr == 0 { return .timeout }
+            if pr < 0 { return .unavailable }
 
+            var fromAddr = sockaddr_in()
+            var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
             let n = recvBuf.withUnsafeMutableBytes { buf in
-                Darwin.recvfrom(fd, buf.baseAddress, buf.count, 0, nil, nil)
+                withUnsafeMutablePointer(to: &fromAddr) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.recvfrom(fd, buf.baseAddress, buf.count, 0, sa, &fromLen)
+                    }
+                }
             }
-            if n <= 0 { return nil }
+            if n <= 0 { return .timeout }
+            guard n >= 20 else { continue }
+            guard fromAddr.sin_addr.s_addr == addr.sin_addr.s_addr else { continue }
+
+            let version = recvBuf[0] >> 4
             let ihl = Int(recvBuf[0] & 0x0F) * 4
-            guard n >= ihl + 16 else { continue }
+            guard version == 4, ihl >= 20, n >= ihl + 16 else { continue }
+
             let rType = recvBuf[ihl]
+            let rCode = recvBuf[ihl + 1]
+            let rIdent = (UInt16(recvBuf[ihl + 4]) << 8) | UInt16(recvBuf[ihl + 5])
             let rSeq = (UInt16(recvBuf[ihl + 6]) << 8) | UInt16(recvBuf[ihl + 7])
             var matchPayload = true
             for k in 0..<8 where recvBuf[ihl + 8 + k] != magic[k] { matchPayload = false; break }
-            if rType == 0 && rSeq == seq && matchPayload {
+
+            if rType == 0 && rCode == 0 && rIdent == ident && rSeq == seq && matchPayload {
                 let dtNs = DispatchTime.now().uptimeNanoseconds - t0
-                return Double(dtNs) / 1_000_000.0
+                return .ok(Double(dtNs) / 1_000_000.0)
             }
         }
     }

@@ -216,6 +216,7 @@ struct DashboardSnapshot {
     var down = 0.0, up = 0.0
     var sessionDown = 0.0, sessionUp = 0.0
     var netInterface: (name: String, ip: String)?
+    var gatewayIP: String?
 
     var disk = DiskSnapshot()
     var diskReadHist: [Double] = []
@@ -970,7 +971,7 @@ final class DashboardCanvasView: NSView {
         let sCard = nextCardRect(sysInfoCardHeight())
         let sHeadY = cardHeader(icon: "info.circle", accent: .systemIndigo, title: "Network & System", in: sCard)
         let ifaceVal = snap.netInterface.map { "\($0.name)  (\($0.ip))" } ?? "Offline"
-        let gwVal = PingMonitor.defaultGateway() ?? "—"
+        let gwVal = snap.gatewayIP ?? "—"
         let sRows: [(String, String)] = [
             ("Interface", ifaceVal),
             ("Gateway", gwVal),
@@ -1213,6 +1214,7 @@ final class FanControlPane: NSView {
     private var hasFans = false
     private var lastThermal = ThermalInfo()
     private var isCurveRunning = false
+    private var curveDebounceWork: DispatchWorkItem?
 
     init(settings: Settings) {
         self.settings = settings
@@ -1751,10 +1753,16 @@ final class FanControlPane: NSView {
 
     @objc private func curveInputChanged() {
         syncCurveUI()
-        // If curve daemon is already running, push slider/switch edits live!
-        if isCurveRunning && !isBusy {
-            onApplyCurve?(currentCurveConfig())
+        // If curve daemon is already running, push slider/switch edits live (debounced).
+        guard isCurveRunning && !isBusy else { return }
+        curveDebounceWork?.cancel()
+        let cfg = currentCurveConfig()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.isCurveRunning, !self.isBusy else { return }
+            self.onApplyCurve?(cfg)
         }
+        curveDebounceWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
     }
 
     @objc private func curvePresetClicked(_ sender: NSButton) {
@@ -1765,6 +1773,7 @@ final class FanControlPane: NSView {
         case 3:  preset = .gaming
         default: preset = .balanced
         }
+        curveDebounceWork?.cancel()
         applyCurvePresetToUI(preset)
         onApplyCurve?(currentCurveConfig())
     }
@@ -1784,6 +1793,7 @@ final class FanControlPane: NSView {
     }
 
     @objc private func applyCurveClicked() {
+        curveDebounceWork?.cancel()
         let cfg = currentCurveConfig()
         onApplyCurve?(cfg)
     }
@@ -1815,6 +1825,7 @@ final class FanControlPane: NSView {
     }
 
     @objc private func presetAutoClicked() {
+        curveDebounceWork?.cancel()
         onSetAuto?()
     }
 

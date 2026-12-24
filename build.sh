@@ -19,7 +19,7 @@ for arg in "$@"; do
 done
 
 rm -rf "$APP" build/PingStats.app
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" build/ModuleCache
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Library/LaunchDaemons" build/ModuleCache
 export CLANG_MODULE_CACHE_PATH="$PWD/build/ModuleCache"
 
 if [[ "$UNIVERSAL" -eq 1 ]]; then
@@ -83,7 +83,25 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP" 2>/dev/null || true
+cat > "$APP/Contents/Library/LaunchDaemons/com.local.nanostats.fan.plist" <<DAEMON_PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.local.nanostats.fan</string>
+  <key>BundleProgram</key><string>Contents/MacOS/NanoStatsFan</string>
+  <key>MachServices</key>
+  <dict>
+    <key>com.local.nanostats.fan</key><true/>
+  </dict>
+  <key>RunAtLoad</key><false/>
+</dict>
+</plist>
+DAEMON_PLIST
+
+# Sign inner helper first, then app bundle (avoid --deep for SMAppService compatibility)
+codesign --force --sign - -i com.local.nanostats.fan "$APP/Contents/MacOS/NanoStatsFan"
+codesign --force --sign - -i com.local.nanostats "$APP"
 echo "✅ Built $APP ($(file -b "$APP/Contents/MacOS/NanoStats"))"
 echo "   Run:     open $APP"
 echo "   Install: cp -R $APP /Applications/"

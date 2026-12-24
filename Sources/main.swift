@@ -109,6 +109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
                 }
             } else if tab == 2 {
                 self.diskSnap = self.diskMon.sample()
+                self.refreshGatewayAsync()
                 self.btMon.sampleAsync(force: false) { devs in
                     self.btDevices = devs
                     self.pushDashboardUpdate()
@@ -482,6 +483,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         snap.sessionDown = netMon.sessionDown
         snap.sessionUp = netMon.sessionUp
         snap.netInterface = netIface
+        snap.gatewayIP = gatewayCache?.ip
+        if gatewayCache == nil { refreshGatewayAsync() }
 
         snap.disk = diskSnap
         snap.diskReadHist = diskReadHist
