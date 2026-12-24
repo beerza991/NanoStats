@@ -489,7 +489,7 @@ final class CustomizeWindowController: NSWindowController {
         refresh()
         if let win = window {
             if !win.isVisible { win.center() }
-            NSApp.activate()
+            NSApp.activate(ignoringOtherApps: true)
             win.makeKeyAndOrderFront(nil)
             win.orderFrontRegardless()
         }

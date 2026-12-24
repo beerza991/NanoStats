@@ -261,7 +261,7 @@ final class Updater: NSObject {
     }
 
     private func presentUpdateAlert(_ release: ReleaseInfo) {
-        NSApp.activate()
+        NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = "NanoStats v\(release.versionString) is Available"
@@ -389,7 +389,7 @@ final class Updater: NSObject {
             progressBar?.isIndeterminate = false
             progressBar?.doubleValue = 0
         }
-        NSApp.activate()
+        NSApp.activate(ignoringOtherApps: true)
         progressWindow?.center()
         progressWindow?.makeKeyAndOrderFront(nil)
     }
@@ -551,7 +551,7 @@ final class Updater: NSObject {
     }
 
     private func showInfoAlert(title: String, message: String, style: NSAlert.Style) {
-        NSApp.activate()
+        NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = style
         alert.messageText = title

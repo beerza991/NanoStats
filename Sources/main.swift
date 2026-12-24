@@ -509,7 +509,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
         if dashboard.popover.isShown {
             dashboard.popover.performClose(nil)
         } else {
-            NSApp.activate()
+            NSApp.activate(ignoringOtherApps: true)
             popoverOpen = true
             diskMon.resetDelta()
             sampleSystem(forceDetailed: true)
@@ -1154,7 +1154,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
 
     private func openPopover(tab: Int?) {
         guard let btn = statusItem.button else { return }
-        NSApp.activate()
+        NSApp.activate(ignoringOtherApps: true)
         popoverOpen = true
         diskMon.resetDelta()
         sampleSystem(forceDetailed: true)
@@ -1293,7 +1293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
     }
 
     @objc func customHost() {
-        NSApp.activate()
+        NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "Custom Ping Target"
         alert.informativeText = "Enter a hostname or IP address (e.g. a game server)."
