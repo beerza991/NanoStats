@@ -1226,7 +1226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
     private func applyFanAuto() {
         let liveUpdate = fanCtrl.isDaemonAlive()
         if !liveUpdate {
-            dashboard.setFanStatus("Authenticating & restoring Auto mode…", isError: false, busy: true)
+            dashboard.setFanStatus("Starting Fan Helper & restoring Auto mode…", isError: false, busy: true)
         }
         fanCtrl.setAuto { [weak self] res in
             guard let self = self else { return }
@@ -1243,7 +1243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSPopo
     private func applyFanManual(_ targets: [(index: Int, rpm: Int)]) {
         let desc = targets.map { "F\($0.index + 1)=\($0.rpm)" }.joined(separator: " ")
         if !fanCtrl.isDaemonAlive() {
-            dashboard.setFanStatus("Authenticating & setting \(desc) RPM…", isError: false, busy: true)
+            dashboard.setFanStatus("Starting Fan Helper & setting \(desc) RPM…", isError: false, busy: true)
         }
         fanCtrl.setManual(targets: targets) { [weak self] res in
             guard let self = self else { return }

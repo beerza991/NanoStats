@@ -1310,7 +1310,7 @@ final class FanControlPane: NSView {
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.lineBreakMode = .byWordWrapping
         statusLabel.maximumNumberOfLines = 2
-        statusLabel.stringValue = "Requires administrator password / Touch ID once when starting."
+        statusLabel.stringValue = "Approve NanoStats Fan Helper in System Settings → General → Login Items once."
         stack.addArrangedSubview(statusLabel)
     }
 

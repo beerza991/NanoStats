@@ -107,12 +107,19 @@ final class FanDaemonEngine: NSObject, FanXPCProtocol {
                 reply(false, "No valid fan targets")
                 return
             }
-            let res = FanControlCLI.applyManualTargets(smc: self.smc, fanCount: self.fanCount, targets: parsed)
+            let res = FanControlCLI.applyManualTargets(
+                smc: self.smc, fanCount: self.fanCount, targets: parsed, restoreOnFailure: true
+            )
             if res.ok {
                 self.mode = .manual(res.clamped)
                 self.lastWrittenTargets = res.clamped
                 self.lastManualSig = res.clamped.keys.sorted().map { "\($0):\(res.clamped[$0]!)" }.joined(separator: ",")
                 self.curveEngaged = true
+            } else {
+                self.mode = .auto
+                self.lastWrittenTargets = [:]
+                self.lastManualSig = ""
+                self.curveEngaged = false
             }
             reply(res.ok, res.error)
         }
@@ -145,7 +152,7 @@ final class FanDaemonEngine: NSObject, FanXPCProtocol {
             let sig = targets.keys.sorted().map { "\($0):\(targets[$0]!)" }.joined(separator: ",")
             let drifted = targets.keys.contains { Int((smc.read("F\($0)Md") ?? -1).rounded()) != 1 }
             if sig != lastManualSig || drifted {
-                let res = FanControlCLI.applyManualTargets(smc: smc, fanCount: fanCount, targets: targets)
+                let res = FanControlCLI.applyManualTargets(smc: smc, fanCount: fanCount, targets: targets, restoreOnFailure: false)
                 if res.ok {
                     lastManualSig = sig
                     lastWrittenTargets = res.clamped
@@ -182,7 +189,7 @@ final class FanDaemonEngine: NSObject, FanXPCProtocol {
             let drifted = (0..<fanCount).contains { Int((smc.read("F\($0)Md") ?? -1).rounded()) != 1 }
             let needsWrite = forceWrite || !curveEngaged || emergency.contains { abs($0.value - (lastWrittenTargets[$0.key] ?? -1)) >= 50 } || drifted
             if needsWrite {
-                let res = FanControlCLI.applyManualTargets(smc: smc, fanCount: fanCount, targets: emergency)
+                let res = FanControlCLI.applyManualTargets(smc: smc, fanCount: fanCount, targets: emergency, restoreOnFailure: false)
                 if res.ok { curveEngaged = true; lastWrittenTargets = res.clamped }
             }
             return
@@ -211,7 +218,7 @@ final class FanDaemonEngine: NSObject, FanXPCProtocol {
         let drifted = (0..<fanCount).contains { Int((smc.read("F\($0)Md") ?? -1).rounded()) != 1 }
         let changedEnough = desired.contains { abs($0.value - (lastWrittenTargets[$0.key] ?? -9999)) >= 75 }
         if forceWrite || !curveEngaged || drifted || changedEnough {
-            let res = FanControlCLI.applyManualTargets(smc: smc, fanCount: fanCount, targets: desired)
+            let res = FanControlCLI.applyManualTargets(smc: smc, fanCount: fanCount, targets: desired, restoreOnFailure: false)
             if res.ok {
                 curveEngaged = true
                 lastWrittenTargets = res.clamped
@@ -288,7 +295,12 @@ enum FanControlCLI {
         return (false, lastErr ?? "Failed to restore automatic fan mode")
     }
 
-    static func applyManualTargets(smc: SMC, fanCount: Int, targets: [Int: Int]) -> (ok: Bool, clamped: [Int: Int], error: String?) {
+    static func applyManualTargets(
+        smc: SMC,
+        fanCount: Int,
+        targets: [Int: Int],
+        restoreOnFailure: Bool = true
+    ) -> (ok: Bool, clamped: [Int: Int], error: String?) {
         var clamped: [Int: Int] = [:]
         for (i, rpm) in targets where i >= 0 && i < fanCount {
             let mn = max(800, Int((smc.read("F\(i)Mn") ?? 1000).rounded()))
@@ -297,40 +309,66 @@ enum FanControlCLI {
         }
         guard !clamped.isEmpty else { return (false, [:], "No valid fan targets") }
 
-        if smc.exists("Ftst") {
-            let curFtst = Int((smc.read("Ftst") ?? 0).rounded())
-            if curFtst != 1 {
-                let unlock = smc.write("Ftst", value: 1)
-                if !unlock.ok {
-                    return (false, clamped, unlock.error ?? "Failed to unlock SMC thermal override (Ftst)")
-                }
-                usleep(50_000)
+        let orderedFans = clamped.keys.sorted()
+        let hasFtst = smc.exists("Ftst")
+
+        if hasFtst && Int((smc.read("Ftst") ?? 0).rounded()) != 1 {
+            let unlock = smc.write("Ftst", value: 1)
+            if !unlock.ok {
+                return (false, clamped, unlock.error ?? "Failed to unlock SMC thermal override (Ftst)")
             }
+            // Give thermalmonitord time to yield control on Apple Silicon
+            usleep(250_000)
+        }
+
+        func isFanSettled(_ i: Int, rpm: Int) -> Bool {
+            let curMode = Int((smc.read("F\(i)Md") ?? -1).rounded())
+            let curTarget = Int((smc.read("F\(i)Tg") ?? -1).rounded())
+            return curMode == 1 && abs(curTarget - rpm) <= 120
         }
 
         var lastErr: String?
-        for attempt in 0..<30 {
-            if smc.exists("Ftst") && Int((smc.read("Ftst") ?? 0).rounded()) != 1 {
+        let maxAttempts = 40
+        for attempt in 0..<maxAttempts {
+            if hasFtst && Int((smc.read("Ftst") ?? 0).rounded()) != 1 {
                 _ = smc.write("Ftst", value: 1)
+                usleep(50_000)
             }
 
             var writesOk = true
-            for (i, rpm) in clamped {
-                let rm = smc.write("F\(i)Md", value: 1)
-                if !rm.ok { writesOk = false; lastErr = rm.error }
+            for i in orderedFans {
+                let rpm = clamped[i]!
+                if isFanSettled(i, rpm: rpm) { continue }
+
+                let curMode = Int((smc.read("F\(i)Md") ?? -1).rounded())
+                if curMode != 1 {
+                    let rm = smc.write("F\(i)Md", value: 1)
+                    if !rm.ok {
+                        writesOk = false
+                        lastErr = rm.error
+                        usleep(15_000)
+                        continue // Don't write target while mode is rejected
+                    }
+                    usleep(15_000)
+                }
+
                 let rt = smc.write("F\(i)Tg", value: Double(rpm))
-                if !rt.ok { writesOk = false; lastErr = rt.error }
+                if !rt.ok {
+                    writesOk = false
+                    lastErr = rt.error
+                }
+                usleep(15_000)
             }
 
-            if writesOk {
-                let settled = clamped.allSatisfy { (i, rpm) in
-                    let curMode = Int((smc.read("F\(i)Md") ?? -1).rounded())
-                    let curTarget = Int((smc.read("F\(i)Tg") ?? -1).rounded())
-                    return curMode == 1 && abs(curTarget - rpm) <= 120
-                }
-                if settled { return (true, clamped, nil) }
+            if writesOk && orderedFans.allSatisfy({ isFanSettled($0, rpm: clamped[$0]!) }) {
+                return (true, clamped, nil)
             }
-            if attempt < 29 { usleep(100_000) }
+
+            if attempt < maxAttempts - 1 { usleep(120_000) }
+        }
+
+        if restoreOnFailure {
+            _ = restoreAuto(smc: smc, fanCount: fanCount)
         }
         return (false, clamped, lastErr ?? "SMC did not retain manual fan target")
     }
